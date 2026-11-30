@@ -85,5 +85,17 @@ feedback channel.
 ## Next step
 
 Owners share the link; read suggestions with `consultorio-mejoras`, mark them with
-`consultorio-mejoras set <id> done`. Pending ideas, deliberately left out to keep it
-simple: password reset (needs an email provider), account deletion button, paid AI tier.
+`consultorio-mejoras set <id> done`. Paid AI tier stays for later.
+
+## Follow-up (authorized 2026-11-30: "usá Resend … andá haciendo los pendientes")
+
+- [x] T6 Password reset by email (Resend, sender `no-reply@becode.com.ar`, link
+      `${APP_URL}/#reset=<token>`, 1 h, single use, logs out other sessions) and
+      self-service account deletion in Ajustes (password required; feedback anonymized).
+      Route: delegated direct (8 files). Parent fixes: delete panel buttons overflow.
+      Startup migration drops NOT NULL on feedback.user_id/email; tested on a DB created
+      by the previous server (row kept). Checks: e2e 30/30 PASS. Commit 35f845c, deployed
+      (zkoy7syfjqdfya1hn936gtz7). Production smoke with a throwaway account
+      (delivered@resend.dev): signup 200, feedback 200, forgot 200 (known and unknown
+      email), delete wrong password 403, delete 200, login afterwards 401, feedback row
+      anonymized then marked dismissed. Coolify envs: RESEND_API_KEY, APP_URL.
