@@ -53,7 +53,7 @@ feedback channel.
       sessions, listed in the patient file. Search box in Pacientes when > 6 patients.
 - [x] T4 Monthly statement per patient (share by WhatsApp / copy) from the accounts sheet,
       and month CSV export from Cuentas.
-- [ ] T5 Tests for the new flows, screenshots, merge, deploy, verify in production.
+- [x] T5 Tests for the new flows, screenshots, merge, deploy, verify in production.
 
 ## Progress
 
@@ -75,3 +75,15 @@ feedback channel.
   "Resumen del mes" (WhatsApp/copy); "Exportar mes (CSV)" without clinical notes; search
   above 6 patients. Parent fixes: `+54 11 …` now gets the mobile 9; textarea font; phone
   no-wrap. Checks: e2e 27/27 PASS; screens reviewed light + dark.
+- T5 done: merged fast-forward to main (5d4411f), pushed, deployed via Coolify API
+  (deployment mpfqrzsumr01yy7puar2t2vp finished). Production checks 2026-11-30 22:20 UTC:
+  /api/health 200, new login/settings/note markup served, /privacidad.html 200,
+  /api/admin/feedback without token 404, `consultorio-mejoras all` authenticates (empty).
+  Not verified in production: a real signup and a real feedback post (no test accounts
+  in prod, same policy as before).
+
+## Next step
+
+Owners share the link; read suggestions with `consultorio-mejoras`, mark them with
+`consultorio-mejoras set <id> done`. Pending ideas, deliberately left out to keep it
+simple: password reset (needs an email provider), account deletion button, paid AI tier.
