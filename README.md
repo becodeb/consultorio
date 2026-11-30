@@ -28,6 +28,11 @@ Env vars:
   the `__Host-` cookie is used. The server only relaxes it when the request itself isn't
   HTTPS (checked via `x-forwarded-proto`), so setting this in production is a no-op behind
   a TLS-terminating proxy but still don't do it.
+- `ADMIN_TOKEN` — optional, at least 24 characters. Enables the owner-only feedback
+  endpoints (`GET /api/admin/feedback?status=new|all`, `PATCH /api/admin/feedback/:id`
+  with `{"status":"new|in_progress|done|dismissed"}`), authenticated with
+  `Authorization: Bearer <ADMIN_TOKEN>`. Unset or shorter, they answer 404. Users send
+  suggestions from Ajustes via `POST /api/feedback` (logged in, 10 per hour).
 - `AI_ROUTER_URL` — base URL of the router. Default `https://ai-router.becode.com.ar`.
 - `AI_ROUTER_MODEL` — optional. Pins a specific model (e.g. `deepseek-chat`) instead of
   the default free-provider cascade (fastest healthy provider first, with failover).

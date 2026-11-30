@@ -1,0 +1,70 @@
+# Feature: Consultorio for any professional
+
+Locator: `odd/tasks/consultorio-pro.md` (Engram mirror: `odd/consultorio-pro/tasks`, project `consultorio`)
+
+## Objective
+
+Make Consultorio look professional and be useful for any independent professional who
+sees people on a schedule (psicopedagogas, psychologists, speech therapists, occupational
+therapists, private tutors), so the owners can share it with colleagues. The AI assistant
+stays free and available to everyone for now. Also add a discreet "suggest an improvement"
+channel whose entries the owner can read and act on later.
+
+## Problem
+
+The app was built for one psicopedagoga: the AI prompt hardcodes her profession, the login
+is a bare form, settings live at the bottom of Pacientes, there is no place for patient
+contact data or session notes, no way to send a reminder or a monthly statement, and no
+feedback channel.
+
+## Scope (authorized by the user on 2026-11-30)
+
+"Mejorala como te parezca … sin complejizarla … implementá las mejoras y deployá", plus
+"un botón en algún lado, quizá en la configuración, para que puedan sugerir cambios".
+
+## Constraints
+
+- Keep every existing behavior and data intact (data v3 blob; new fields are optional, no
+  migration needed beyond defaults). The original user must not lose anything.
+- No build step, no npm deps on the server. UI copy in Spanish (es-AR, voseo, as the app
+  already uses); code and comments in English.
+- Few new options: every addition must be optional and out of the way.
+- Privacy: session notes and contact data are never sent to the AI.
+- TDD: off (source: project has no TDD config). Checks: `node --check` + e2e suite
+  `NODE_PATH=/tmp/pw/node_modules node tools/e2e.mjs` (system Chromium).
+- RDD: off (global, user decision 2026-09-23).
+- Delivery: feature branch `feat/consultorio-pro`, work-unit commits, merged to `main`
+  and deployed by Coolify API (repo has no PR flow; earlier phases went straight to main).
+  Strategy: `single-pr`-equivalent (one branch merged once) — the user asked to ship it.
+
+## Tasks
+
+- [x] T1 Settings sheet ("Ajustes", gear button): name, profession, session length,
+      backups, account/logout, "Sugerir una mejora". Moves those out of Pacientes.
+      First-run welcome asks name + profession (skippable). AI prompt uses the
+      profession instead of the hardcoded "psicopedagoga". Professional login screen
+      (tagline, short value list, show-password).
+- [x] T2 Feedback channel: `POST /api/feedback` (logged-in, rate-limited, text ≤ 2000
+      chars + current view), sqlite table `feedback`; admin `GET /api/admin/feedback` and
+      `PATCH /api/admin/feedback/:id` behind `ADMIN_TOKEN` bearer; local script
+      `consultorio-mejoras` to list and mark them.
+- [ ] T3 Patient file: optional contact (responsable, phone) and general notes in the
+      editor; WhatsApp reminder button for the next session; per-session notes on marked
+      sessions, listed in the patient file. Search box in Pacientes when > 6 patients.
+- [ ] T4 Monthly statement per patient (share by WhatsApp / copy) from the accounts sheet,
+      and month CSV export from Cuentas.
+- [ ] T5 Tests for the new flows, screenshots, merge, deploy, verify in production.
+
+## Progress
+
+- T1+T2 done (route: delegated direct, writer trigger: 6 files). Settings sheet with gear
+  top-right on every view; welcome sheet on fresh accounts only; profession in voice
+  context and neutral prompt; login with tagline, benefits on signup, show-password,
+  privacy page `privacidad.html`. Feedback: `POST /api/feedback`, admin endpoints behind
+  `ADMIN_TOKEN` (404 when missing/wrong). `ADMIN_TOKEN` declared in docker-compose and set
+  on the Coolify app; local reader `~/.local/bin/consultorio-mejoras` (token in
+  `~/.credentials/consultorio-admin.env`).
+  Checks: e2e 22/22 PASS (incl. settings, welcome, profession/no-name, prompt). Screens
+  reviewed by hand (login, signup, welcome, empty Hoy, settings).
+  Note: the Pi rebooted at 21:47 mid-task; a first writer's partial work survived in the
+  tree and the second writer completed it.

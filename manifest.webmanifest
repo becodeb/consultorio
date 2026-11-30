@@ -2,7 +2,7 @@
   "id": "/",
   "name": "Consultorio",
   "short_name": "Consultorio",
-  "description": "Pacientes, presentes, horarios y pagos.",
+  "description": "Agenda, asistencias y cobros para profesionales independientes.",
   "lang": "es-AR",
   "start_url": "/",
   "scope": "/",

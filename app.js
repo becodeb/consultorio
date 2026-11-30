@@ -12,6 +12,7 @@ const PREV = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-
 const NEXT = PREV.replace('M15 5l-7 7 7 7', 'M9 5l7 7-7 7');
 const CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg>';
 const XICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+const GEAR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 const KEBAB = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>';
 
 /* ============================================================
@@ -92,7 +93,7 @@ function mountTimePicker(container, initial) {
 }
 
 function emptyDb() {
-  return { version: 3, patients: [], changes: [], attendance: [], payments: [], settings: { sessionMinutes: DEFAULT_SESSION_MINUTES } };
+  return { version: 3, patients: [], changes: [], attendance: [], payments: [], settings: { sessionMinutes: DEFAULT_SESSION_MINUTES, name: '', profession: '' } };
 }
 
 /**
@@ -132,6 +133,10 @@ function migrate(raw) {
     });
     db = { version: 2, patients, changes: [], attendance, payments: [], settings: { sessionMinutes: DEFAULT_SESSION_MINUTES } };
   }
+
+  // Optional profile settings (added after v3 shipped): default to empty strings.
+  if (typeof db.settings.name !== 'string') db.settings.name = '';
+  if (typeof db.settings.profession !== 'string') db.settings.profession = '';
 
   // v2 -> v3 per patient: one dated history entry from `since`. Skipped for a patient that
   // already has schedules/prices (so re-migrating a v3 doc is a safe no-op for it).
@@ -463,7 +468,10 @@ function buildVoiceContext(db) {
   const present = db.attendance.filter(a => a.date.startsWith(prefix) && a.status === 'present');
   const monthTotals = { month: prefix, total: present.reduce((t, s) => t + s.price, 0), sessions: present.length };
 
+  // Only the profession (free text, no personal data) goes to the model — never the
+  // user's name, contact data or notes.
   return {
+    profession: (db.settings && db.settings.profession) || '',
     today: todayIso, todayWeekday: DAYS[today.getDay()], now: nowHM(today),
     next14Days, prev7Days, patients, appointments, monthTotals,
   };
@@ -787,24 +795,40 @@ const authError = document.getElementById('auth-error');
 const authSubmit = document.getElementById('auth-submit');
 const authToggle = document.getElementById('auth-toggle');
 let authMode = 'login';
+const settingsBtn = document.getElementById('settings-btn');
+settingsBtn.innerHTML = GEAR;
 
 function showAuthView() {
   authView.hidden = false;
   document.querySelector('nav.tabs').hidden = true;
   document.getElementById('mic-fab').hidden = true;
+  settingsBtn.hidden = true;
   app.hidden = true;
 }
 function hideAuthView() {
   authView.hidden = true;
   document.querySelector('nav.tabs').hidden = false;
   document.getElementById('mic-fab').hidden = false;
+  settingsBtn.hidden = false;
   app.hidden = false;
 }
 function updateAuthUi() {
-  authSubmit.textContent = authMode === 'login' ? 'Entrar' : 'Crear cuenta';
+  authSubmit.textContent = authMode === 'login' ? 'Entrar' : 'Crear cuenta gratis';
+  authView.classList.toggle('signup', authMode === 'signup');
   authToggle.textContent = authMode === 'login' ? '¿No tenés cuenta? Creá una' : '¿Ya tenés cuenta? Entrá';
   authError.hidden = true;
+  authForm.elements.password.autocomplete = authMode === 'login' ? 'current-password' : 'new-password';
 }
+const pwToggle = document.getElementById('pw-toggle');
+pwToggle.addEventListener('click', () => {
+  const input = authForm.elements.password;
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  pwToggle.setAttribute('aria-pressed', String(show));
+  pwToggle.setAttribute('aria-label', show ? 'Ocultar contraseña' : 'Mostrar contraseña');
+  pwToggle.querySelector('.eye-on').hidden = show;
+  pwToggle.querySelector('.eye-off').hidden = !show;
+});
 authToggle.addEventListener('click', () => { authMode = authMode === 'login' ? 'signup' : 'login'; updateAuthUi(); });
 authForm.addEventListener('submit', async e => {
   e.preventDefault();
@@ -877,6 +901,7 @@ async function afterLogin({ id, email }) {
 
   hideAuthView();
   render();
+  maybeShowWelcome();
 }
 
 async function boot() {
@@ -928,6 +953,7 @@ function render() {
   document.querySelectorAll('nav.tabs button').forEach(b =>
     b.setAttribute('aria-selected', String(b.dataset.view === state.view)));
   ({ hoy: renderHoy, semana: renderSemana, mes: renderMes, pacientes: renderPacientes, cuentas: renderCuentas })[state.view]();
+  if (settingsSheet.open) fillSettings(); // e.g. after a 409 replaced the local data
 }
 
 /** Ongoing session (within [start, start+sessionMinutes)), or one still unmarked up to
@@ -1028,8 +1054,16 @@ function renderHoy() {
     ${isToday ? `<div id="now-card-slot">${nowCardHtml()}</div>` : ''}`;
 
   if (!db.patients.length) {
-    html += `<div class="empty">Todavía no hay pacientes.<br>
-      <button class="btn primary" data-act="new">Agregar paciente</button></div>`;
+    html += `<div class="guide">
+      <h2>Para empezar</h2>
+      <ol>
+        <li>Agregá tus pacientes con su horario y precio.</li>
+        <li>Cada día marcá quién vino.</li>
+        <li>Llevá las cuentas solo.</li>
+      </ol>
+      <p class="guide-tip">Tip: tocá el micrófono y decí “agregá a Lucía, 15 mil, los lunes a las 17”.</p>
+      <button class="btn primary" data-act="new">Agregar paciente</button>
+    </div>`;
   } else {
     if (appts.length) {
       html += '<ul class="list">' + appts.map(apptRowHtml).join('') + '</ul>';
@@ -1235,19 +1269,6 @@ function renderPacientes() {
       </li>`).join('')}</ul></details>`;
   }
 
-  html += `<div class="backup">
-    <button class="btn ghost" data-act="export">Descargar copia</button>
-    <button class="btn ghost" data-act="import">Cargar copia</button>
-  </div>
-  <div class="settings-line">
-    <label class="inline">Duración de sesión (minutos)
-      <input type="number" id="session-minutes" min="5" step="5" value="${db.settings.sessionMinutes}">
-    </label>
-  </div>
-  <div class="settings-line account-line">
-    <span class="muted">${esc(userEmail || '')}</span>
-    <button class="btn ghost small" data-act="logout">Cerrar sesión</button>
-  </div>`;
   app.innerHTML = html;
 }
 
@@ -1657,18 +1678,6 @@ app.addEventListener('click', e => {
     openEditor(findPatient(db, id));
   } else if (act === 'restore') {
     findPatient(db, id).active = true; save(); render(); toast('Paciente reactivado');
-  } else if (act === 'export') {
-    const blob = new Blob([JSON.stringify(db, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `consultorio-${iso(new Date())}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  } else if (act === 'import') {
-    document.getElementById('import-file').click();
-  } else if (act === 'logout') {
-    if (!confirm('¿Cerrar sesión?')) return;
-    fetch('/api/logout', { method: 'POST' }).finally(() => { window.location.reload(); });
   }
 });
 
@@ -1693,12 +1702,118 @@ document.querySelector('nav.tabs').addEventListener('click', e => {
   state.view = b.dataset.view; render();
 });
 
-app.addEventListener('change', e => {
-  if (e.target.id === 'session-minutes') {
-    const v = Math.max(5, Math.round(Number(e.target.value)) || DEFAULT_SESSION_MINUTES);
-    db.settings.sessionMinutes = v;
-    save();
+/* ---------- settings sheet + first-run welcome ---------- */
+const settingsSheet = document.getElementById('settings-sheet');
+const setName = document.getElementById('set-name');
+const setProfession = document.getElementById('set-profession');
+const setMinutes = document.getElementById('session-minutes');
+
+function cleanText(v, max) { return String(v || '').replace(/\s+/g, ' ').trim().slice(0, max); }
+
+/** Fills the sheet from db, leaving the field being typed in alone. */
+function fillSettings() {
+  const put = (el, v) => { if (document.activeElement !== el) el.value = v; };
+  put(setName, db.settings.name || '');
+  put(setProfession, db.settings.profession || '');
+  put(setMinutes, db.settings.sessionMinutes);
+  document.getElementById('settings-email').textContent = userEmail || '';
+}
+
+function openSettings() {
+  fillSettings();
+  settingsSheet.showModal();
+}
+settingsBtn.addEventListener('click', openSettings);
+
+/** Writes the sheet's fields back into db.settings; saves only when something changed. */
+function commitSettings() {
+  if (!db) return;
+  const next = {
+    name: cleanText(setName.value, 80),
+    profession: cleanText(setProfession.value, 60),
+    sessionMinutes: Math.max(5, Math.round(Number(setMinutes.value)) || DEFAULT_SESSION_MINUTES),
+  };
+  let changed = false;
+  for (const k of Object.keys(next)) {
+    if (db.settings[k] !== next[k]) { db.settings[k] = next[k]; changed = true; }
   }
+  if (changed) save();
+}
+
+settingsSheet.addEventListener('change', commitSettings);
+settingsSheet.addEventListener('close', commitSettings);
+document.getElementById('settings-close').onclick = () => settingsSheet.close();
+settingsSheet.addEventListener('click', e => {
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  if (el.dataset.act === 'export') {
+    const blob = new Blob([JSON.stringify(db, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `consultorio-${iso(new Date())}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  } else if (el.dataset.act === 'import') {
+    document.getElementById('import-file').click();
+  } else if (el.dataset.act === 'logout') {
+    if (!confirm('¿Cerrar sesión?')) return;
+    fetch('/api/logout', { method: 'POST' }).finally(() => { window.location.reload(); });
+  }
+});
+
+/* ---------- feedback ("Sugerir una mejora") ---------- */
+const feedbackSheet = document.getElementById('feedback-sheet');
+const feedbackForm = document.getElementById('feedback-form');
+document.getElementById('open-feedback').onclick = () => {
+  settingsSheet.close();
+  feedbackForm.reset();
+  feedbackSheet.showModal();
+};
+document.getElementById('feedback-cancel').onclick = () => feedbackSheet.close();
+feedbackForm.addEventListener('submit', async e => {
+  e.preventDefault();
+  const text = feedbackForm.elements.text.value.trim();
+  if (text.length < 3) { toast('Escribí unas palabras más.'); return; }
+  const btn = feedbackForm.querySelector('button[type="submit"]');
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/feedback', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text, view: state.view }),
+    });
+    if (!res.ok) throw new Error(String(res.status));
+    feedbackSheet.close();
+    toast('¡Gracias! La vamos a leer.');
+  } catch {
+    toast('No pudimos enviarlo. Probá de nuevo.');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+const welcomeSheet = document.getElementById('welcome-sheet');
+const welcomeForm = document.getElementById('welcome-form');
+
+/** Shown once, right after login, to an account that has no patients and was never welcomed. */
+function maybeShowWelcome() {
+  if (!db || db.patients.length || db.settings.welcomed) return;
+  welcomeForm.elements.name.value = db.settings.name || '';
+  welcomeForm.elements.profession.value = db.settings.profession || '';
+  welcomeSheet.showModal();
+}
+
+welcomeForm.addEventListener('submit', e => {
+  e.preventDefault();
+  db.settings.name = cleanText(welcomeForm.elements.name.value, 80);
+  db.settings.profession = cleanText(welcomeForm.elements.profession.value, 60);
+  welcomeSheet.close();
+});
+document.getElementById('welcome-skip').onclick = () => welcomeSheet.close();
+// Any way of closing (Empezar, Ahora no, Esc) counts as seen, so it never shows twice.
+welcomeSheet.addEventListener('close', () => {
+  if (!db) return;
+  db.settings.welcomed = true;
+  save();
 });
 
 /* ---------- reschedule sheet ---------- */

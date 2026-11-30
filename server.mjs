@@ -64,9 +64,24 @@ db.exec(`
     version INTEGER NOT NULL,
     updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    text TEXT NOT NULL,
+    view TEXT,
+    user_agent TEXT,
+    status TEXT NOT NULL DEFAULT 'new',
+    created_at TEXT NOT NULL
+  );
 `);
 
 const stmt = {
+  insertFeedback: db.prepare('INSERT INTO feedback (user_id, email, text, view, user_agent, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+  feedbackByStatus: db.prepare('SELECT * FROM feedback WHERE status = ? ORDER BY id DESC LIMIT 500'),
+  feedbackAll: db.prepare('SELECT * FROM feedback ORDER BY id DESC LIMIT 500'),
+  setFeedbackStatus: db.prepare('UPDATE feedback SET status = ? WHERE id = ?'),
+  feedbackById: db.prepare('SELECT * FROM feedback WHERE id = ?'),
   insertUser: db.prepare('INSERT INTO users (id, email, pass_hash, created_at) VALUES (?, ?, ?, ?)'),
   userByEmail: db.prepare('SELECT * FROM users WHERE email = ?'),
   userById: db.prepare('SELECT * FROM users WHERE id = ?'),
@@ -186,6 +201,7 @@ const voiceLimiter = makeLimiter(30, 60_000);
 // Kept strict in production; the e2e suite raises it via env for its own signups.
 const authLimiter = makeLimiter(Number(process.env.AUTH_RATE_LIMIT) || 10, 60_000);
 const generalLimiter = makeLimiter(300, 60_000);
+const feedbackLimiter = makeLimiter(10, 60 * 60_000); // keyed by user id
 
 function clientIp(req) { return req.socket.remoteAddress || 'unknown'; }
 
@@ -267,6 +283,7 @@ function isBlockedPath(relFromRoot) {
 async function serveStatic(req, res, pathname) {
   let rel = decodeURIComponent(pathname);
   if (rel === '/' || rel === '') rel = '/index.html';
+  if (rel === '/privacidad' || rel === '/privacidad/') rel = '/privacidad.html';
   rel = rel.replace(/^\/+/, '');
   const resolved = path.normalize(path.join(ROOT, rel));
   const inRoot = resolved === ROOT || resolved.startsWith(ROOT_WITH_SEP);
@@ -415,14 +432,14 @@ function extractJsonObject(text) {
   return null;
 }
 
-function systemPrompt() {
-  return `You are a scheduling and billing assistant for an Argentine "psicopedagoga" (learning-support therapist). She controls her daily agenda by speaking or typing short Spanish (es-AR) instructions. You receive her instruction as "text" plus a JSON "context": today's date and weekday, the current time, the next 14 days and previous 7 days as "YYYY-MM-DD Weekday" strings, her active and inactive patients (id, name, current price, priceHistory — every {"from","amount"} entry ever set, oldest first, current weekly schedule, scheduledSchedule — any future {"from","slots"} entries already scheduled, balance — positive means the patient owes that amount, negative means they have a credit), the computed appointments for the current and next week (patientId, date, time, status, moved, extra), and this month's totals.
+function systemPrompt(profession = '') {
+  return `You are a scheduling and billing assistant for an independent professional in Argentina${profession ? ` (their profession: "${profession}")` : ' (for example a psicopedagoga, psychologist or speech therapist)'}. The user controls their daily agenda by speaking or typing short Spanish (es-AR) instructions. You receive their instruction as "text" plus a JSON "context": today's date and weekday, the current time, the next 14 days and previous 7 days as "YYYY-MM-DD Weekday" strings, their active and inactive patients (id, name, current price, priceHistory — every {"from","amount"} entry ever set, oldest first, current weekly schedule, scheduledSchedule — any future {"from","slots"} entries already scheduled, balance — positive means the patient owes that amount, negative means they have a credit), the computed appointments for the current and next week (patientId, date, time, status, moved, extra), and this month's totals.
 
-Resolve relative dates ("hoy", "mañana", "el jueves", "esta semana", "la semana que viene") strictly against the provided day lists — never invent a date outside them unless she states one explicitly (YYYY-MM-DD or an unambiguous day/month). "Esta semana X viene el jueves en vez del martes" means a reschedule_once whose fromDate is THIS WEEK's Tuesday (look it up in the appointments list for that patient) and toDate is this week's Thursday.
+Resolve relative dates ("hoy", "mañana", "el jueves", "esta semana", "la semana que viene") strictly against the provided day lists — never invent a date outside them unless the user states one explicitly (YYYY-MM-DD or an unambiguous day/month). "Esta semana X viene el jueves en vez del martes" means a reschedule_once whose fromDate is THIS WEEK's Tuesday (look it up in the appointments list for that patient) and toDate is this week's Thursday.
 
 Match patient names fuzzily by first name (accents/diminutives allowed) against the patients list. If the instruction could match more than one active patient, or is otherwise ambiguous, do not guess: return no action for that part and ask for clarification in "reply" (in Spanish).
 
-Numbers spoken in words are Argentine Spanish ("quince mil" = 15000). A bare hour spoken in a scheduling context ("a las cinco", "a las seis") means afternoon/evening (17:00, 18:00) unless she says "de la mañana" or the number is already 13 or higher. All times, everywhere (actions and "reply" alike), are 24-hour: "16:00" or "16 hs" — never "4 PM"/"4:00 PM"/"4 de la tarde" in a reply.
+Numbers spoken in words are Argentine Spanish ("quince mil" = 15000). A bare hour spoken in a scheduling context ("a las cinco", "a las seis") means afternoon/evening (17:00, 18:00) unless the user says "de la mañana" or the number is already 13 or higher. All times, everywhere (actions and "reply" alike), are 24-hour: "16:00" or "16 hs" — never "4 PM"/"4:00 PM"/"4 de la tarde" in a reply.
 
 Reply with ONLY one JSON object, no prose, no markdown fences: {"actions": [...], "reply": "..."}. "reply" is always a short, plain Spanish sentence: it answers direct questions (e.g. "¿cuánto llevo este mes?" using monthTotals, "¿cuánto me debe X?"/"¿quién me debe?" using each patient's balance), asks for clarification when needed, or briefly confirms what you understood. "actions" is a possibly-empty array; every entry is exactly one of:
 - {"type":"mark_attendance","patientId":"...","date":"YYYY-MM-DD","status":"present"|"absent"}
@@ -432,16 +449,23 @@ Reply with ONLY one JSON object, no prose, no markdown fences: {"actions": [...]
 - {"type":"add_patient","name":"...","price":0,"schedule":[{"day":0,"time":"HH:MM","every"?:1|2,"anchor"?:"YYYY-MM-DD"}]}  (day: 0=Sunday..6=Saturday)
 - {"type":"update_patient","patientId":"...","name"?:"...","price"?:0,"schedule"?:[...]}  (price/schedule here always mean "starting today, right now" — use schedule_change/price_change instead for anything starting on a specific future date)
 - {"type":"schedule_change","patientId":"...","from":"YYYY-MM-DD","schedule":[{"day":0,"time":"HH:MM","every"?:1|2,"anchor"?:"YYYY-MM-DD"}]}  (the patient's full new weekly schedule, effective from "from" onward; everything before "from" keeps showing the old schedule)
-- {"type":"price_change","patientId":"...","from":"YYYY-MM-DD","amount":0}  ("from" can be in the future (effective from then on; a session already marked before "from" keeps its frozen price) OR in the past (correcting what she actually charged since that date — the client then re-prices every already-marked session from "from" onward and reports in "reply" how many changed, e.g. "a partir de junio" when she means she's been charging that amount since then, not starting now)
+- {"type":"price_change","patientId":"...","from":"YYYY-MM-DD","amount":0}  ("from" can be in the future (effective from then on; a session already marked before "from" keeps its frozen price) OR in the past (correcting what the user actually charged since that date — the client then re-prices every already-marked session from "from" onward and reports in "reply" how many changed, e.g. "a partir de junio" when they mean they've been charging that amount since then, not starting now)
 - {"type":"deactivate_patient","patientId":"..."}
-- {"type":"record_payment","patientId":"...","amount":number|null,"date":"YYYY-MM-DD"}  (amount null means "everything owed"; use null when she does not name a number and does not clearly mean a single session's price, e.g. "Martina me pagó" or "Sofía me pagó el mes" both mean null — the client resolves it to the current balance. "Joaquín pagó lo de hoy" means the price of today's session, a specific number, not null. Only propose record_payment when the balance context or her words make it unambiguous that a payment happened; a question like "¿cuánto me debe X?" is answered in "reply", never as a record_payment action.)
-Use exact "id" values from context.patients for patientId; never invent one. add_patient is the only action type without a patientId. If she names several patients at once ("vinieron Joaquín y Tomás"), return one mark_attendance action per patient.
+- {"type":"record_payment","patientId":"...","amount":number|null,"date":"YYYY-MM-DD"}  (amount null means "everything owed"; use null when the user does not name a number and does not clearly mean a single session's price, e.g. "Martina me pagó" or "Sofía me pagó el mes" both mean null — the client resolves it to the current balance. "Joaquín pagó lo de hoy" means the price of today's session, a specific number, not null. Only propose record_payment when the balance context or the user's words make it unambiguous that a payment happened; a question like "¿cuánto me debe X?" is answered in "reply", never as a record_payment action.)
+Use exact "id" values from context.patients for patientId; never invent one. add_patient is the only action type without a patientId. If the user names several patients at once ("vinieron Joaquín y Tomás"), return one mark_attendance action per patient.
 
-A schedule or price change always takes a "from" date resolved the same way as any other date ("a partir del 1 de noviembre", "desde el mes que viene", "desde el lunes"). "Martina L.: desde el 1/11 viene Jue 17:00" and "Martina L.: $20.000 desde el 1/11" are the kind of plain confirmation to give back in "reply" once you have both the date and the new value. A past "from" for a price correction reads differently in Spanish — "desde junio le cobro/cobraba quince mil", "corregí el precio de Tomás: desde agosto eran dieciocho mil" — but is still just a price_change with that past date; the client re-prices and reports the affected session count itself, so "reply" only needs the plain confirmation. If she asks for a bulk change across everyone ("desde noviembre todos los precios suben un 10%", "a todos les subo 2000 desde el lunes"), return one price_change per active patient, each computed from THAT patient's own current price (not a single shared number), rounded to the nearest $500, and say in "reply" that amounts were rounded to the nearest $500. A plain price/schedule question about the past or the history itself ("¿cuánto le cobraba a Martina en agosto?", "¿cuándo le aumenté a Tomás?", "¿qué horario tenía antes Joaquín?") is answered from priceHistory/scheduledSchedule in "reply" — never as an action.
+A schedule or price change always takes a "from" date resolved the same way as any other date ("a partir del 1 de noviembre", "desde el mes que viene", "desde el lunes"). "Martina L.: desde el 1/11 viene Jue 17:00" and "Martina L.: $20.000 desde el 1/11" are the kind of plain confirmation to give back in "reply" once you have both the date and the new value. A past "from" for a price correction reads differently in Spanish — "desde junio le cobro/cobraba quince mil", "corregí el precio de Tomás: desde agosto eran dieciocho mil" — but is still just a price_change with that past date; the client re-prices and reports the affected session count itself, so "reply" only needs the plain confirmation. If the user asks for a bulk change across everyone ("desde noviembre todos los precios suben un 10%", "a todos les subo 2000 desde el lunes"), return one price_change per active patient, each computed from THAT patient's own current price (not a single shared number), rounded to the nearest $500, and say in "reply" that amounts were rounded to the nearest $500. A plain price/schedule question about the past or the history itself ("¿cuánto le cobraba a Martina en agosto?", "¿cuándo le aumenté a Tomás?", "¿qué horario tenía antes Joaquín?") is answered from priceHistory/scheduledSchedule in "reply" — never as an action.
 
-A schedule slot is weekly by default; "every":2 makes it biweekly (every two weeks), and then "anchor" is REQUIRED: a concrete "YYYY-MM-DD" date (resolved against the day lists, same rules as any other date) of one week where she DOES come — "empieza este lunes" / "la próxima es el jueves que viene" both give you that anchor date directly. Omit "every"/"anchor" entirely for an ordinary weekly slot. Examples: "Lucía viene cada dos semanas los lunes a las 16, empieza este lunes" → schedule [{"day":1,"time":"16:00","every":2,"anchor":"<this Monday's date>"}]. "Tomás pasa a venir cada 15 días, la próxima es el jueves que viene" → update_patient with schedule [{"day":4,"time":"<his existing Thursday time>","every":2,"anchor":"<next Thursday's date>"}].
+A schedule slot is weekly by default; "every":2 makes it biweekly (every two weeks), and then "anchor" is REQUIRED: a concrete "YYYY-MM-DD" date (resolved against the day lists, same rules as any other date) of one week where the patient DOES come — "empieza este lunes" / "la próxima es el jueves que viene" both give you that anchor date directly. Omit "every"/"anchor" entirely for an ordinary weekly slot. Examples: "Lucía viene cada dos semanas los lunes a las 16, empieza este lunes" → schedule [{"day":1,"time":"16:00","every":2,"anchor":"<this Monday's date>"}]. "Tomás pasa a venir cada 15 días, la próxima es el jueves que viene" → update_patient with schedule [{"day":4,"time":"<his existing Thursday time>","every":2,"anchor":"<next Thursday's date>"}].
 
-You may also receive prior turns of this same conversation as extra messages before the current one: a real "user" message for what she said, and an "assistant" message whose content is JSON {"reply":"...","done":[...]} — "done" is a plain-language list of what was already applied (or "No hecho: <reason>" for something that was not). Never propose an action that duplicates one already listed in a prior "done". If the most recent assistant turn's "reply" asked her for missing information to complete an action (e.g. add_patient needs a name/price/schedule, reschedule_once needs a day/time, record_payment needs an amount, schedule_change/price_change needs a "from" date and/or the new value), and her current message reads like an answer to exactly that question (e.g. just a name, price and schedule; just a day and time; just a number; just a date), complete that same pending action now using the new information — do not ask again or start over. If her current message clearly starts something unrelated instead, treat it as a fresh request and ignore the pending question.`;
+You may also receive prior turns of this same conversation as extra messages before the current one: a real "user" message for what the user said, and an "assistant" message whose content is JSON {"reply":"...","done":[...]} — "done" is a plain-language list of what was already applied (or "No hecho: <reason>" for something that was not). Never propose an action that duplicates one already listed in a prior "done". If the most recent assistant turn's "reply" asked the user for missing information to complete an action (e.g. add_patient needs a name/price/schedule, reschedule_once needs a day/time, record_payment needs an amount, schedule_change/price_change needs a "from" date and/or the new value), and the user's current message reads like an answer to exactly that question (e.g. just a name, price and schedule; just a day and time; just a number; just a date), complete that same pending action now using the new information — do not ask again or start over. If the current message clearly starts something unrelated instead, treat it as a fresh request and ignore the pending question.`;
+}
+
+/** Profession is free text from the client that ends up inside the system prompt, so it is
+ *  reduced to a short plain string: no control characters, quotes or backticks. */
+function sanitizeProfession(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u001f\u007f"'`]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
 }
 
 /**
@@ -530,7 +554,7 @@ async function fetchAiRouterOnce(messages) {
 async function callLlm(text, context, history = []) {
   if (!AI_ROUTER_URL) throw Object.assign(new Error('ai-router not configured'), { code: 'NOT_CONFIGURED' });
 
-  const messages = [{ role: 'system', content: systemPrompt() }];
+  const messages = [{ role: 'system', content: systemPrompt(sanitizeProfession(context && context.profession)) }];
   for (const turn of history) {
     if (turn.role === 'user') messages.push({ role: 'user', content: turn.text });
     else messages.push({ role: 'assistant', content: JSON.stringify({ reply: turn.reply, done: turn.done }) });
@@ -588,6 +612,60 @@ async function handleVoice(req, res) {
 }
 
 /* ============================================================
+   Feedback ("Sugerir una mejora") + admin read/triage
+   ============================================================ */
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+const FEEDBACK_STATUSES = ['new', 'in_progress', 'done', 'dismissed'];
+
+async function handleFeedback(req, res) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: 'No autenticado.' });
+  if (!originOk(req)) return sendJson(res, 403, { error: 'Origen inválido.' });
+  if (!feedbackLimiter(session.userId)) return sendJson(res, 429, { error: 'Ya nos mandaste varias sugerencias, probá más tarde.' });
+  const payload = await readJsonBody(req, res, 16 * 1024);
+  if (payload === undefined) return;
+  const text = typeof payload.text === 'string' ? payload.text.trim() : '';
+  if (text.length < 3 || text.length > 2000) return sendJson(res, 400, { error: 'El mensaje debe tener entre 3 y 2000 caracteres.' });
+  const view = typeof payload.view === 'string' ? payload.view.slice(0, 40) : '';
+  const ua = String(req.headers['user-agent'] || '').slice(0, 300);
+  const info = stmt.insertFeedback.run(session.userId, session.email, text, view, ua, nowIso());
+  sendJson(res, 200, { ok: true, id: Number(info.lastInsertRowid) });
+}
+
+/** Admin endpoints exist only when ADMIN_TOKEN is long enough; otherwise they look absent. */
+function adminAuthorized(req) {
+  if (ADMIN_TOKEN.length < 24) return false;
+  const m = /^Bearer (.+)$/.exec(req.headers.authorization || '');
+  if (!m) return false;
+  const given = crypto.createHash('sha256').update(m[1]).digest();
+  const expected = crypto.createHash('sha256').update(ADMIN_TOKEN).digest();
+  return crypto.timingSafeEqual(given, expected);
+}
+
+async function handleAdminFeedback(req, res, url) {
+  // A missing/wrong token also answers 404 so the endpoints stay invisible to probes.
+  if (!adminAuthorized(req)) return sendJson(res, 404, { error: 'No encontrado.' });
+  if (req.method === 'GET' && url.pathname === '/api/admin/feedback') {
+    const status = url.searchParams.get('status') || 'new';
+    const rows = status === 'all' ? stmt.feedbackAll.all()
+      : FEEDBACK_STATUSES.includes(status) ? stmt.feedbackByStatus.all(status) : null;
+    if (!rows) return sendJson(res, 400, { error: 'status inválido.' });
+    return sendJson(res, 200, { items: rows });
+  }
+  const m = /^\/api\/admin\/feedback\/(\d+)$/.exec(url.pathname);
+  if (req.method === 'PATCH' && m) {
+    const payload = await readJsonBody(req, res, 4 * 1024);
+    if (payload === undefined) return;
+    if (!FEEDBACK_STATUSES.includes(payload.status)) return sendJson(res, 400, { error: 'status inválido.' });
+    const id = Number(m[1]);
+    if (!stmt.feedbackById.get(id)) return sendJson(res, 404, { error: 'No encontrado.' });
+    stmt.setFeedbackStatus.run(payload.status, id);
+    return sendJson(res, 200, { ok: true, id, status: payload.status });
+  }
+  return sendJson(res, 404, { error: 'No encontrado.' });
+}
+
+/* ============================================================
    Router
    ============================================================ */
 const server = http.createServer(async (req, res) => {
@@ -609,6 +687,9 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'PUT' && url.pathname === '/api/data') return void await handlePutData(req, res);
       if (req.method === 'POST' && url.pathname === '/api/voice') return void await handleVoice(req, res);
 
+      if (req.method === 'POST' && url.pathname === '/api/feedback') return void await handleFeedback(req, res);
+      if (url.pathname.startsWith('/api/admin/feedback')) return void await handleAdminFeedback(req, res, url);
+
       return sendJson(res, 404, { error: 'No encontrado.' });
     }
 
@@ -616,7 +697,7 @@ const server = http.createServer(async (req, res) => {
       await serveStatic(req, res, url.pathname);
       return;
     }
-    res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8', allow: 'GET, HEAD, POST, PUT' });
+    res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8', allow: 'GET, HEAD, POST, PUT, PATCH' });
     res.end('Method not allowed');
   } catch (e) {
     console.error('server error:', e.message);

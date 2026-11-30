@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacidad · Consultorio</title>
+<meta name="description" content="Qué datos guarda Consultorio, dónde y cómo se usan.">
+<meta name="theme-color" content="#F5F7FA">
+<link rel="icon" type="image/svg+xml" href="/icons/icon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #F5F7FA;
+    --surface: #FFFFFF;
+    --ink: #1E2F45;
+    --muted: #66768A;
+    --line: #DCE3EA;
+    --moved: #6D5BD0;
+    --display: "Bricolage Grotesque", system-ui, sans-serif;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #141C26;
+      --surface: #1C2633;
+      --ink: #E6ECF2;
+      --muted: #93A2B4;
+      --line: #2E3B4B;
+      --moved: #B4A6F2;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--paper); color: var(--ink);
+    font: 400 16px/1.6 var(--display);
+  }
+  main { max-width: 640px; margin: 0 auto; padding: 24px 16px 56px; }
+  .back { display: inline-block; margin-bottom: 20px; color: var(--moved); font-weight: 700; text-decoration: none; }
+  h1 { margin: 0 0 8px; font: 700 30px/1.15 var(--display); letter-spacing: -.01em; }
+  .lead { color: var(--muted); margin: 0 0 28px; }
+  h2 { margin: 28px 0 8px; font: 700 20px/1.25 var(--display); }
+  p, ul { margin: 0 0 12px; }
+  ul { padding-left: 22px; }
+  li { margin-bottom: 6px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 4px 20px 16px; }
+  .updated { color: var(--muted); font-size: 14px; margin-top: 28px; }
+</style>
+</head>
+<body>
+<main>
+  <a class="back" href="/">&larr; Volver a Consultorio</a>
+  <h1>Privacidad</h1>
+  <p class="lead">Lo que guardamos, dónde y para qué. En pocas palabras y sin letra chica.</p>
+
+  <div class="card">
+    <h2>Qué guardamos</h2>
+    <ul>
+      <li>El mail de tu cuenta (y tu contraseña, guardada de forma cifrada: nadie puede leerla).</li>
+      <li>La información de agenda que cargás: pacientes, horarios, asistencias, precios y pagos.</li>
+      <li>Si lo completás, tu nombre y tu profesión.</li>
+    </ul>
+
+    <h2>Dónde se guarda</h2>
+    <p>En nuestro servidor, asociada a tu cuenta, y en una copia dentro de tu navegador para que la app funcione rápido y aguante cortes de conexión. Cada cuenta ve solamente sus propios datos.</p>
+
+    <h2>Qué no hacemos</h2>
+    <p>No vendemos ni compartimos tus datos con nadie para publicidad ni para ningún otro fin comercial.</p>
+
+    <h2>Asistente por voz</h2>
+    <p>Cuando usás el asistente, enviamos a un proveedor de inteligencia artificial solamente el texto de lo que pediste y la agenda, con cada paciente identificado por su nombre de pila y la inicial del apellido (por ejemplo, “Martina L.”). Nunca enviamos datos de contacto ni notas, ni tu nombre ni tu mail. También le indicamos tu profesión, si la cargaste, para que entienda mejor tus pedidos.</p>
+
+    <h2>Tus datos son tuyos</h2>
+    <p>Podés descargar una copia completa en cualquier momento desde <strong>Ajustes</strong> &rarr; <strong>Descargar copia</strong>.</p>
+    <p>Si querés que borremos tu cuenta y tus datos, pedínoslo desde <strong>Ajustes</strong> &rarr; <strong>Sugerir una mejora</strong> y los eliminamos.</p>
+  </div>
+
+  <p class="updated">Última actualización: noviembre de 2026.</p>
+</main>
+</body>
+</html>

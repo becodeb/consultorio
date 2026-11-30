@@ -3,7 +3,7 @@ FROM node:24-alpine
 WORKDIR /app
 
 # Static assets only (no npm dependencies — server.mjs uses Node built-ins only).
-COPY index.html styles.css app.js server.mjs README.md manifest.webmanifest sw.js ./
+COPY index.html privacidad.html styles.css app.js server.mjs README.md manifest.webmanifest sw.js ./
 COPY icons ./icons
 
 # Cloudflare caches .css/.js for hours after a deploy; index.html carries a `?v=__V__`

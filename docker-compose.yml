@@ -10,6 +10,7 @@ services:
       DATA_DIR: /data
       PORT: 3000
       AI_ROUTER_URL: ${AI_ROUTER_URL:-https://ai-router.becode.com.ar}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
     volumes:
       - consultorio-data:/data
 
