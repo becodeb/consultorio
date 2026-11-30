@@ -924,12 +924,29 @@ function hideAuthView() {
   settingsBtn.hidden = false;
   app.hidden = false;
 }
+const authHeading = document.getElementById('auth-heading');
+const authEmailLabel = document.getElementById('auth-email-label');
+const authPwLabel = document.getElementById('auth-pw-label');
+const authForgot = document.getElementById('auth-forgot');
+const authInfo = document.getElementById('auth-info');
+let resetToken = '';
+/** authMode: 'login' | 'signup' | 'forgot' (ask for the reset mail) | 'reset' (new password). */
 function updateAuthUi() {
-  authSubmit.textContent = authMode === 'login' ? 'Entrar' : 'Crear cuenta gratis';
-  authView.classList.toggle('signup', authMode === 'signup');
-  authToggle.textContent = authMode === 'login' ? '¿No tenés cuenta? Creá una' : '¿Ya tenés cuenta? Entrá';
+  const m = authMode;
+  const recovery = m === 'forgot' || m === 'reset';
+  authSubmit.textContent = { login: 'Entrar', signup: 'Crear cuenta gratis', forgot: 'Mandarme el enlace', reset: 'Guardar contraseña' }[m];
+  authSubmit.hidden = false;
+  authView.classList.toggle('signup', m === 'signup');
+  authView.classList.toggle('recovery', recovery);
+  authToggle.textContent = { login: '¿No tenés cuenta? Creá una', signup: '¿Ya tenés cuenta? Entrá', forgot: 'Volver', reset: 'Pedir un enlace nuevo' }[m];
+  authHeading.hidden = !recovery;
+  authHeading.textContent = m === 'forgot' ? 'Recuperar contraseña' : 'Nueva contraseña';
+  authEmailLabel.hidden = m === 'reset';
+  authPwLabel.hidden = m === 'forgot';
+  authForgot.hidden = m !== 'login';
   authError.hidden = true;
-  authForm.elements.password.autocomplete = authMode === 'login' ? 'current-password' : 'new-password';
+  authInfo.hidden = true;
+  authForm.elements.password.autocomplete = m === 'login' ? 'current-password' : 'new-password';
 }
 const pwToggle = document.getElementById('pw-toggle');
 pwToggle.addEventListener('click', () => {
@@ -941,7 +958,11 @@ pwToggle.addEventListener('click', () => {
   pwToggle.querySelector('.eye-on').hidden = show;
   pwToggle.querySelector('.eye-off').hidden = !show;
 });
-authToggle.addEventListener('click', () => { authMode = authMode === 'login' ? 'signup' : 'login'; updateAuthUi(); });
+authToggle.addEventListener('click', () => {
+  authMode = { login: 'signup', signup: 'login', forgot: 'login', reset: 'forgot' }[authMode];
+  updateAuthUi();
+});
+authForgot.addEventListener('click', () => { authMode = 'forgot'; updateAuthUi(); });
 authForm.addEventListener('submit', async e => {
   e.preventDefault();
   const email = authForm.elements.email.value.trim();
@@ -949,6 +970,34 @@ authForm.addEventListener('submit', async e => {
   authError.hidden = true;
   authSubmit.disabled = true;
   try {
+    if (authMode === 'forgot') {
+      const res = await fetch('/api/password/forgot', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email }),
+      });
+      if (res.ok) { authInfo.hidden = false; authSubmit.hidden = true; return; }
+      const body = await res.json().catch(() => ({}));
+      authError.textContent = body.error || 'No se pudo completar la acción';
+      authError.hidden = false;
+      return;
+    }
+    if (authMode === 'reset') {
+      const res = await fetch('/api/password/reset', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: resetToken, password }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        authError.textContent = body.error || 'No se pudo completar la acción';
+        authError.hidden = false;
+        return;
+      }
+      resetToken = '';
+      history.replaceState(null, '', location.pathname + location.search);
+      authMode = 'login';
+      updateAuthUi();
+      authForm.elements.password.value = '';
+      await afterLogin(body);
+      return;
+    }
     const res = await fetch(authMode === 'login' ? '/api/login' : '/api/signup', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -1017,12 +1066,23 @@ async function afterLogin({ id, email }) {
 }
 
 async function boot() {
+  // A reset link opens the "new password" form, even if this browser is already logged in.
+  if (location.hash.startsWith('#reset=')) {
+    resetToken = decodeURIComponent(location.hash.slice('#reset='.length));
+    authMode = 'reset';
+    updateAuthUi();
+    showAuthView();
+    return;
+  }
   try {
     const res = await fetch('/api/me');
     if (res.ok) { await afterLogin(await res.json()); return; }
   } catch { /* fall through to auth view */ }
   updateAuthUi();
   showAuthView();
+  try {
+    if (sessionStorage.getItem('consultorio.deleted')) { sessionStorage.removeItem('consultorio.deleted'); toast('Tu cuenta fue eliminada.'); }
+  } catch {}
 }
 
 let toastTimer;
@@ -1928,6 +1988,54 @@ settingsSheet.addEventListener('click', e => {
   } else if (el.dataset.act === 'logout') {
     if (!confirm('¿Cerrar sesión?')) return;
     fetch('/api/logout', { method: 'POST' }).finally(() => { window.location.reload(); });
+  }
+});
+
+/* ---------- account deletion (bottom of Ajustes) ---------- */
+const deleteForm = document.getElementById('delete-form');
+const deleteOpen = document.getElementById('delete-open');
+const deleteError = document.getElementById('delete-error');
+function setDeletePanel(open) {
+  deleteForm.hidden = !open;
+  deleteOpen.hidden = open;
+  deleteError.hidden = true;
+  deleteForm.reset();
+  if (open) deleteForm.elements.password.focus();
+}
+deleteOpen.addEventListener('click', () => setDeletePanel(true));
+document.getElementById('delete-cancel').addEventListener('click', () => setDeletePanel(false));
+settingsSheet.addEventListener('close', () => setDeletePanel(false));
+deleteForm.addEventListener('submit', async e => {
+  e.preventDefault();
+  const btn = deleteForm.querySelector('button[type="submit"]');
+  btn.disabled = true;
+  deleteError.hidden = true;
+  try {
+    const res = await fetch('/api/account', {
+      method: 'DELETE', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: deleteForm.elements.password.value }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      deleteError.textContent = body.error || 'No se pudo eliminar la cuenta';
+      deleteError.hidden = false;
+      return;
+    }
+    // Stop any pending sync, wipe the local copies, then reload into the login screen.
+    const id = userId;
+    userId = null;
+    dirty = false;
+    clearTimeout(saveDebounceTimer);
+    try {
+      for (const k of [`consultorio.cache.${id}`, cacheKeyFor(cacheKeyFor(id)), `consultorio.voice.${id}`]) localStorage.removeItem(k);
+      sessionStorage.setItem('consultorio.deleted', '1');
+    } catch {}
+    window.location.reload();
+  } catch {
+    deleteError.textContent = 'No se pudo conectar con el servidor';
+    deleteError.hidden = false;
+  } finally {
+    btn.disabled = false;
   }
 });
 

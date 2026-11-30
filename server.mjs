@@ -10,7 +10,9 @@
  * for local dev / e2e only — see the cookie section below), AI_ROUTER_URL (default
  * https://ai-router.becode.com.ar), optional AI_ROUTER_MODEL (pin a model instead of the
  * free-provider cascade) and AI_ROUTER_TOKEN (only sent, as a bearer token, when set —
- * required for a paid pinned model such as deepseek-chat).
+ * required for a paid pinned model such as deepseek-chat). Password-reset mail: RESEND_API_KEY
+ * (unset = mail disabled, nothing is sent), MAIL_FROM, APP_URL (base of the reset link).
+ * MAIL_OUTBOX_FILE is a test-only hook: outgoing mails are appended to it as JSON lines.
  */
 import http from 'node:http';
 import fs from 'node:fs/promises';
@@ -38,6 +40,11 @@ const INSECURE_COOKIES = process.env.INSECURE_COOKIES === '1';
 const AI_ROUTER_URL = process.env.AI_ROUTER_URL || 'https://ai-router.becode.com.ar';
 const AI_ROUTER_MODEL = process.env.AI_ROUTER_MODEL || '';
 const AI_ROUTER_TOKEN = process.env.AI_ROUTER_TOKEN || '';
+// Empty strings (docker-compose passes unset vars as "") count as unset.
+const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
+const MAIL_FROM = process.env.MAIL_FROM || 'Consultorio <no-reply@becode.com.ar>';
+const APP_URL = (process.env.APP_URL || 'https://consultorio.becode.com.ar').replace(/\/+$/, '');
+const MAIL_OUTBOX_FILE = process.env.MAIL_OUTBOX_FILE || ''; // test-only hook
 
 /* ============================================================
    Storage: node:sqlite, one file under DATA_DIR
@@ -66,15 +73,44 @@ db.exec(`
   );
   CREATE TABLE IF NOT EXISTS feedback (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id TEXT NOT NULL,
-    email TEXT NOT NULL,
+    user_id TEXT,
+    email TEXT,
     text TEXT NOT NULL,
     view TEXT,
     user_agent TEXT,
     status TEXT NOT NULL DEFAULT 'new',
     created_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS password_resets (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+  );
 `);
+
+// Databases created before account deletion have NOT NULL on feedback.user_id/email, which
+// would block anonymizing rows. SQLite cannot drop a constraint in place, so rebuild once.
+if (db.prepare('PRAGMA table_info(feedback)').all().some(c => (c.name === 'user_id' || c.name === 'email') && c.notnull)) {
+  db.exec(`
+    BEGIN;
+    CREATE TABLE feedback_new (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, email TEXT, text TEXT NOT NULL,
+      view TEXT, user_agent TEXT, status TEXT NOT NULL DEFAULT 'new', created_at TEXT NOT NULL
+    );
+    INSERT INTO feedback_new (id, user_id, email, text, view, user_agent, status, created_at)
+      SELECT id, user_id, email, text, view, user_agent, status, created_at FROM feedback;
+    DROP TABLE feedback;
+    ALTER TABLE feedback_new RENAME TO feedback;
+    COMMIT;
+  `);
+}
+
+/** Runs fn inside one transaction (node:sqlite has no helper for it). */
+function inTransaction(fn) {
+  db.exec('BEGIN');
+  try { const out = fn(); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; }
+}
 
 const stmt = {
   insertFeedback: db.prepare('INSERT INTO feedback (user_id, email, text, view, user_agent, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
@@ -89,6 +125,16 @@ const stmt = {
   sessionByHash: db.prepare('SELECT * FROM sessions WHERE token_hash = ?'),
   touchSession: db.prepare('UPDATE sessions SET last_seen = ? WHERE token_hash = ?'),
   deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
+  deleteSessionsByUser: db.prepare('DELETE FROM sessions WHERE user_id = ?'),
+  setPassHash: db.prepare('UPDATE users SET pass_hash = ? WHERE id = ?'),
+  insertReset: db.prepare('INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES (?, ?, ?)'),
+  resetByHash: db.prepare('SELECT * FROM password_resets WHERE token_hash = ?'),
+  consumeReset: db.prepare('UPDATE password_resets SET used_at = ? WHERE token_hash = ? AND used_at IS NULL'),
+  retireResets: db.prepare('UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at IS NULL'),
+  deleteResetsByUser: db.prepare('DELETE FROM password_resets WHERE user_id = ?'),
+  deleteDocByUser: db.prepare('DELETE FROM docs WHERE user_id = ?'),
+  deleteUser: db.prepare('DELETE FROM users WHERE id = ?'),
+  anonymizeFeedback: db.prepare('UPDATE feedback SET user_id = NULL, email = NULL WHERE user_id = ?'),
   docByUser: db.prepare('SELECT * FROM docs WHERE user_id = ?'),
   upsertDoc: db.prepare(`
     INSERT INTO docs (user_id, data, version, updated_at) VALUES (?, ?, 1, ?)
@@ -202,6 +248,10 @@ const voiceLimiter = makeLimiter(30, 60_000);
 const authLimiter = makeLimiter(Number(process.env.AUTH_RATE_LIMIT) || 10, 60_000);
 const generalLimiter = makeLimiter(300, 60_000);
 const feedbackLimiter = makeLimiter(10, 60 * 60_000); // keyed by user id
+// Password-reset requests: per IP and per email (the e2e suite raises it via env).
+const RESET_RATE_LIMIT = Number(process.env.RESET_RATE_LIMIT) || 5;
+const forgotIpLimiter = makeLimiter(RESET_RATE_LIMIT, 60 * 60_000);
+const forgotEmailLimiter = makeLimiter(RESET_RATE_LIMIT, 60 * 60_000);
 
 function clientIp(req) { return req.socket.remoteAddress || 'unknown'; }
 
@@ -370,6 +420,124 @@ function handleMe(req, res) {
   const session = getSession(req);
   if (!session) return sendJson(res, 401, { error: 'No autenticado.' });
   sendJson(res, 200, { id: session.userId, email: session.email });
+}
+
+/* ============================================================
+   Password reset by email (Resend) + account deletion
+   ============================================================ */
+const RESET_TTL_MS = 60 * 60 * 1000;
+const RESET_BAD_LINK = 'El enlace venció o ya se usó. Pedí uno nuevo.';
+
+/** Sends one mail through the Resend HTTP API. Never throws; failures log the status only
+ *  (never the token, the key or the body). MAIL_OUTBOX_FILE (tests) records every mail. */
+async function sendMail({ to, subject, text, html }) {
+  if (MAIL_OUTBOX_FILE) {
+    try { fsSync.appendFileSync(MAIL_OUTBOX_FILE, JSON.stringify({ to, subject, text }) + '\n'); } catch { /* test hook only */ }
+  }
+  if (!RESEND_API_KEY) { console.log('mail disabled: RESEND_API_KEY not set, nothing sent'); return; }
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${RESEND_API_KEY}`, 'content-type': 'application/json', 'user-agent': 'consultorio' },
+      body: JSON.stringify({ from: MAIL_FROM, to: [to], subject, text, html }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) console.error('mail: Resend answered', res.status);
+  } catch (e) {
+    console.error('mail: send failed:', e.name);
+  }
+}
+
+function resetMail(link) {
+  const subject = 'Restablecé tu contraseña de Consultorio';
+  const text = `Hola,\n\nPediste crear una contraseña nueva para tu cuenta de Consultorio. Abrí este enlace:\n\n${link}\n\nEl enlace vale por 1 hora y se puede usar una sola vez. Si no lo pediste vos, ignorá este mensaje: tu contraseña no cambia.\n\nConsultorio`;
+  const html = `<!doctype html><html lang="es"><body style="margin:0;padding:24px;background:#f5f3ee;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#1E2F45">
+<div style="max-width:480px;margin:0 auto;background:#ffffff;border-radius:14px;padding:28px">
+<h1 style="margin:0 0 16px;font-size:20px;color:#1E2F45">Consultorio</h1>
+<p style="margin:0 0 12px;font-size:16px;line-height:1.5">Pediste crear una contraseña nueva para tu cuenta.</p>
+<p style="margin:24px 0"><a href="${link}" style="display:inline-block;background:#1E2F45;color:#ffffff;text-decoration:none;font-weight:700;padding:13px 22px;border-radius:10px">Crear contraseña nueva</a></p>
+<p style="margin:0 0 12px;font-size:14px;line-height:1.5;color:#55627a">El enlace vale por 1 hora y se puede usar una sola vez. Si el botón no funciona, copiá esta dirección en tu navegador:<br><span style="word-break:break-all">${link}</span></p>
+<p style="margin:0;font-size:14px;line-height:1.5;color:#55627a">Si no lo pediste vos, ignorá este mensaje: tu contraseña no cambia.</p>
+</div></body></html>`;
+  return { subject, text, html };
+}
+
+async function handleForgot(req, res) {
+  if (!authLimiter(clientIp(req))) return sendJson(res, 429, { error: 'Demasiados intentos, esperá un minuto.' });
+  if (!originOk(req)) return sendJson(res, 403, { error: 'Origen inválido.' });
+  if (!forgotIpLimiter(clientIp(req))) return sendJson(res, 429, { error: 'Pediste varios enlaces seguidos. Probá de nuevo más tarde.' });
+  const payload = await readJsonBody(req, res, 16 * 1024);
+  if (payload === undefined) return;
+
+  const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  // Past this point the answer is always the same 200, so nothing reveals whether the
+  // address has an account (a per-email limit hit is silent for the same reason).
+  const user = EMAIL_RE.test(email) && forgotEmailLimiter(email) ? stmt.userByEmail.get(email) : null;
+  if (user) {
+    const token = crypto.randomBytes(32).toString('base64url');
+    inTransaction(() => {
+      stmt.retireResets.run(nowIso(), user.id);
+      stmt.insertReset.run(hashToken(token), user.id, new Date(Date.now() + RESET_TTL_MS).toISOString());
+    });
+    // Not awaited: the response must not wait on (or time) the mail provider.
+    void sendMail({ to: user.email, ...resetMail(`${APP_URL}/#reset=${token}`) });
+  }
+  sendJson(res, 200, { ok: true });
+}
+
+async function handleReset(req, res) {
+  if (!authLimiter(clientIp(req))) return sendJson(res, 429, { error: 'Demasiados intentos, esperá un minuto.' });
+  if (!originOk(req)) return sendJson(res, 403, { error: 'Origen inválido.' });
+  const payload = await readJsonBody(req, res, 16 * 1024);
+  if (payload === undefined) return;
+
+  const token = typeof payload.token === 'string' ? payload.token : '';
+  const password = typeof payload.password === 'string' ? payload.password : '';
+  if (password.length < 8) return sendJson(res, 400, { error: 'La contraseña debe tener al menos 8 caracteres.' });
+
+  const row = token ? stmt.resetByHash.get(hashToken(token)) : null;
+  const user = row && !row.used_at && row.expires_at > nowIso() ? stmt.userById.get(row.user_id) : null;
+  if (!user) return sendJson(res, 400, { error: RESET_BAD_LINK });
+
+  const sessionToken = newSessionToken();
+  const ok = inTransaction(() => {
+    // The conditional UPDATE makes the token single-use even with concurrent requests.
+    if (stmt.consumeReset.run(nowIso(), row.token_hash).changes !== 1) return false;
+    stmt.retireResets.run(nowIso(), user.id);
+    stmt.setPassHash.run(hashPassword(password), user.id);
+    stmt.deleteSessionsByUser.run(user.id); // every other device is logged out
+    stmt.insertSession.run(hashToken(sessionToken), user.id, nowIso(), nowIso());
+    return true;
+  });
+  if (!ok) return sendJson(res, 400, { error: RESET_BAD_LINK });
+  setSessionCookie(req, res, sessionToken);
+  sendJson(res, 200, { id: user.id, email: user.email });
+}
+
+/** DELETE /api/account {password}: removes the account and every row tied to it. Feedback
+ *  text stays, anonymized. */
+async function handleDeleteAccount(req, res) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: 'No autenticado.' });
+  if (!authLimiter(clientIp(req))) return sendJson(res, 429, { error: 'Demasiados intentos, esperá un minuto.' });
+  if (!originOk(req)) return sendJson(res, 403, { error: 'Origen inválido.' });
+  const payload = await readJsonBody(req, res, 16 * 1024);
+  if (payload === undefined) return;
+
+  const password = typeof payload.password === 'string' ? payload.password : '';
+  const user = stmt.userById.get(session.userId);
+  if (!user || !verifyPassword(password, user.pass_hash)) {
+    return sendJson(res, 403, { error: 'La contraseña no es correcta.' });
+  }
+  inTransaction(() => {
+    stmt.deleteDocByUser.run(user.id);
+    stmt.deleteSessionsByUser.run(user.id);
+    stmt.deleteResetsByUser.run(user.id);
+    stmt.anonymizeFeedback.run(user.id);
+    stmt.deleteUser.run(user.id);
+  });
+  clearSessionCookie(req, res);
+  sendJson(res, 200, { ok: true });
 }
 
 /* ============================================================
@@ -682,6 +850,9 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST' && url.pathname === '/api/signup') return void await handleSignup(req, res);
       if (req.method === 'POST' && url.pathname === '/api/login') return void await handleLogin(req, res);
       if (req.method === 'POST' && url.pathname === '/api/logout') return void await handleLogout(req, res);
+      if (req.method === 'POST' && url.pathname === '/api/password/forgot') return void await handleForgot(req, res);
+      if (req.method === 'POST' && url.pathname === '/api/password/reset') return void await handleReset(req, res);
+      if (req.method === 'DELETE' && url.pathname === '/api/account') return void await handleDeleteAccount(req, res);
       if (req.method === 'GET' && url.pathname === '/api/me') return void handleMe(req, res);
       if (req.method === 'GET' && url.pathname === '/api/data') return void handleGetData(req, res);
       if (req.method === 'PUT' && url.pathname === '/api/data') return void await handlePutData(req, res);
@@ -697,7 +868,7 @@ const server = http.createServer(async (req, res) => {
       await serveStatic(req, res, url.pathname);
       return;
     }
-    res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8', allow: 'GET, HEAD, POST, PUT, PATCH' });
+    res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8', allow: 'GET, HEAD, POST, PUT, PATCH, DELETE' });
     res.end('Method not allowed');
   } catch (e) {
     console.error('server error:', e.message);

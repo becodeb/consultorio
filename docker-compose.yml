@@ -11,6 +11,9 @@ services:
       PORT: 3000
       AI_ROUTER_URL: ${AI_ROUTER_URL:-https://ai-router.becode.com.ar}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      APP_URL: ${APP_URL:-}
     volumes:
       - consultorio-data:/data
 

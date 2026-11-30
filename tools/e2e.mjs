@@ -1916,6 +1916,160 @@ async function scenarioPatientSearch(browser, origin) {
   }
 }
 
+/* ---------- scenarios: password reset + account deletion ---------- */
+let OUTBOX_FILE = '';
+const ADMIN_TOKEN = 'e2e-admin-token-0123456789abcdef';
+function readOutbox() {
+  try { return fs.readFileSync(OUTBOX_FILE, 'utf-8').split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; }
+}
+async function waitForMail(to, count = 1) {
+  for (let i = 0; i < 40; i++) {
+    const mails = readOutbox().filter(m => m.to === to);
+    if (mails.length >= count) return mails[count - 1];
+    await new Promise(r => setTimeout(r, 100));
+  }
+  throw new Error(`no mail for ${to} in the outbox`);
+}
+const postJson = (page, url, body, method = 'POST') => page.evaluate(async ([u, b, m]) => {
+  const res = await fetch(u, { method: m, headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) });
+  return { status: res.status, body: await res.json().catch(() => null) };
+}, [url, body, method]);
+
+async function scenarioForgotNoEnumeration(browser, origin) {
+  const { context, page } = await freshPage(browser);
+  try {
+    const email = nextEmail('forgot');
+    await signup(page, origin, email);
+    const known = await postJson(page, '/api/password/forgot', { email });
+    const unknown = await postJson(page, '/api/password/forgot', { email: nextEmail('nobody') });
+    const junk = await postJson(page, '/api/password/forgot', { email: 'not-an-email' });
+    assertEqual(known.status, 200, 'known email answers 200');
+    assertEqual(JSON.stringify(known), JSON.stringify(unknown), 'known and unknown emails get an identical answer');
+    assertEqual(JSON.stringify(known), JSON.stringify(junk), 'a malformed email gets the same answer too');
+    const mail = await waitForMail(email);
+    assertTrue(mail.subject === 'Restablecé tu contraseña de Consultorio', 'reset mail subject');
+    assertTrue(mail.text.includes('https://consultorio.becode.com.ar/#reset='), 'link is built from APP_URL, not the request host');
+    assertTrue(mail.text.includes('1 hora'), 'mail says the link expires in 1 hour');
+    assertEqual(readOutbox().filter(m => m.to !== email).length, 0, 'no mail goes to unknown addresses');
+  } finally {
+    await context.close();
+  }
+}
+
+async function scenarioPasswordReset(browser, origin) {
+  const email = nextEmail('reset');
+  const a = await freshPage(browser);
+  const b = await freshPage(browser);
+  const c = await freshPage(browser);
+  const d = await freshPage(browser);
+  const e = await freshPage(browser);
+  try {
+    await signup(a.page, origin, email);
+    await login(b.page, origin, email); // the "other device"
+    // Ask for the link through the UI.
+    await c.page.goto(origin);
+    await c.page.waitForSelector('#auth-view:not([hidden])');
+    await c.page.click('#auth-forgot');
+    assertEqual(await c.page.locator('#auth-pw-label').isHidden(), true, 'forgot mode hides the password field');
+    await c.page.fill('#auth-form [name="email"]', email);
+    await c.page.click('#auth-submit');
+    await c.page.waitForSelector('#auth-info:not([hidden])');
+    assertTrue((await c.page.locator('#auth-info').innerText()).includes('Si hay una cuenta con ese mail'), 'neutral confirmation text');
+    assertEqual(await c.page.locator('#auth-toggle').innerText(), 'Volver', 'Volver link is shown');
+    const mail = await waitForMail(email);
+    const token = /#reset=([\w-]+)/.exec(mail.text)[1];
+
+    // Open the link in a clean browser, set a new password, land logged in.
+    await d.page.goto(`${origin}/#reset=${token}`);
+    await d.page.waitForSelector('#auth-view:not([hidden])');
+    assertEqual(await d.page.locator('#auth-heading').innerText(), 'Nueva contraseña', 'reset mode heading');
+    assertEqual(await d.page.locator('#auth-email-label').isHidden(), true, 'reset mode hides the email field');
+    await d.page.fill('#auth-form [name="password"]', 'newpassword456');
+    await d.page.click('#auth-submit');
+    await d.page.waitForSelector('nav.tabs:not([hidden])');
+    assertEqual(await d.page.evaluate(() => location.hash), '', 'the token is removed from the URL');
+    assertEqual((await d.page.evaluate(() => fetch('/api/me').then(r => r.status))), 200, 'reset logs the user in');
+
+    // Other device is logged out; old password fails; new one works.
+    assertEqual((await b.page.evaluate(() => fetch('/api/me').then(r => r.status))), 401, 'other sessions are logged out');
+    await e.page.goto(origin);
+    const old = await postJson(e.page, '/api/login', { email, password: 'password123' });
+    assertEqual(old.status, 401, 'old password no longer works');
+    const fresh = await postJson(e.page, '/api/login', { email, password: 'newpassword456' });
+    assertEqual(fresh.status, 200, 'new password works');
+
+    // The link cannot be reused.
+    const reuse = await postJson(e.page, '/api/password/reset', { token, password: 'anotherone789' });
+    assertEqual(reuse.status, 400, 'a used link is rejected');
+    assertEqual(reuse.body.error, 'El enlace venció o ya se usó. Pedí uno nuevo.', 'Spanish error message');
+    const bogus = await postJson(e.page, '/api/password/reset', { token: 'nope', password: 'anotherone789' });
+    assertEqual(bogus.status, 400, 'an unknown token is rejected');
+    const short = await postJson(e.page, '/api/password/reset', { token, password: 'short' });
+    assertEqual(short.status, 400, 'a short password is rejected');
+    // In the UI the dead link shows the message and a way back to "forgot".
+    const f = await freshPage(browser);
+    try {
+      await f.page.goto(`${origin}/#reset=${token}`);
+      await f.page.waitForSelector('#auth-view:not([hidden])');
+      await f.page.fill('#auth-form [name="password"]', 'anotherone789');
+      await f.page.click('#auth-submit');
+      await f.page.waitForSelector('#auth-error:not([hidden])');
+      assertTrue((await f.page.locator('#auth-error').innerText()).includes('El enlace venció'), 'UI shows the expired-link message');
+      await f.page.click('#auth-toggle');
+      assertEqual(await f.page.locator('#auth-heading').innerText(), 'Recuperar contraseña', 'link goes back to forgot mode');
+    } finally { await f.context.close(); }
+  } finally {
+    for (const x of [a, b, c, d, e]) await x.context.close();
+  }
+}
+
+async function scenarioAccountDeletion(browser, origin) {
+  const { context, page } = await freshPage(browser);
+  try {
+    const email = nextEmail('delete');
+    await signup(page, origin, email);
+    await seedServer(page, buildSeed());
+    const me = await page.evaluate(() => fetch('/api/me').then(r => r.json()));
+    const fb = await postJson(page, '/api/feedback', { text: 'sugerencia de prueba de borrado', view: 'hoy' });
+    assertEqual(fb.status, 200, 'feedback accepted');
+    assertTrue(await page.evaluate(id => Object.keys(localStorage).some(k => k.includes(id)), me.id), 'a local cache exists before deleting');
+
+    await openSettings(page);
+    const lastIsDelete = await page.evaluate(() => {
+      const inner = document.querySelector('#settings-sheet .sheet-inner');
+      const kids = [...inner.children].filter(el => !el.hidden);
+      return kids[kids.length - 1].id === 'delete-open';
+    });
+    assertTrue(lastIsDelete, '"Eliminar mi cuenta" is the last element of Ajustes');
+    await page.click('#delete-open');
+    assertTrue((await page.locator('#delete-form').innerText()).includes('No se puede deshacer'), 'warning is shown');
+    // Wrong password: rejected, account intact.
+    await page.fill('#delete-form [name="password"]', 'wrongpassword');
+    await page.click('#delete-form button[type="submit"]');
+    await page.waitForSelector('#delete-error:not([hidden])');
+    assertEqual((await page.evaluate(() => fetch('/api/me').then(r => r.status))), 200, 'wrong password keeps the account');
+    // Right password: deleted.
+    await page.fill('#delete-form [name="password"]', 'password123');
+    await page.click('#delete-form button[type="submit"]');
+    await page.waitForSelector('#auth-view:not([hidden])');
+    await page.waitForSelector('.toast.show');
+    assertEqual((await page.locator('.toast').innerText()).trim(), 'Tu cuenta fue eliminada.', 'confirmation toast');
+    assertEqual(await page.evaluate(id => Object.keys(localStorage).filter(k => k.includes(id)).length, me.id), 0, 'local cache and voice history are cleared');
+    const after = await postJson(page, '/api/login', { email, password: 'password123' });
+    assertEqual(after.status, 401, 'login fails after deletion');
+    assertEqual((await page.evaluate(() => fetch('/api/me').then(r => r.status))), 401, 'session is gone');
+    // The suggestion survives, anonymized.
+    const res = await fetch(`${origin}/api/admin/feedback?status=all`, { headers: { authorization: `Bearer ${ADMIN_TOKEN}` } });
+    const items = (await res.json()).items;
+    const row = items.find(i => i.text === 'sugerencia de prueba de borrado');
+    assertTrue(!!row, 'feedback text is kept');
+    assertEqual(row.user_id, null, 'feedback user_id is cleared');
+    assertEqual(row.email, null, 'feedback email is cleared');
+  } finally {
+    await context.close();
+  }
+}
+
 function checkSyntax() {
   const files = ['app.js', 'server.mjs', 'tools/e2e.mjs'];
   for (const f of files) {
@@ -1932,7 +2086,9 @@ async function main() {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'consultorio-e2e-'));
   const routerPort = await getFreePort();
   const routerServer = await startMockRouter(routerPort);
+  OUTBOX_FILE = path.join(dataDir, 'mail-outbox.jsonl');
   const env = { ...process.env, PORT: String(port), HOST: '127.0.0.1', DATA_DIR: dataDir, INSECURE_COOKIES: '1', AUTH_RATE_LIMIT: '100',
+    RESET_RATE_LIMIT: '100', MAIL_OUTBOX_FILE: OUTBOX_FILE, ADMIN_TOKEN, RESEND_API_KEY: '', APP_URL: '', MAIL_FROM: '',
     AI_ROUTER_URL: `http://127.0.0.1:${routerPort}` };
   const origin = `http://127.0.0.1:${port}`;
 
@@ -1988,6 +2144,11 @@ async function main() {
     await check('session notes: add/edit from Hoy, listed in the patient log (30 + Ver más), Deshacer asks first', () => scenarioSessionNotes(browser, origin));
     await check('monthly statement text/WhatsApp/copy and month CSV (no clinical notes)', () => scenarioStatementAndCsv(browser, origin));
     await check('Pacientes search: live, accent-insensitive, only above 6 patients', () => scenarioPatientSearch(browser, origin));
+
+    // Password reset by email + account deletion
+    await check('forgot password: identical 200 for known/unknown/malformed emails, mail only for the real account', () => scenarioForgotNoEnumeration(browser, origin));
+    await check('password reset: link sets a new password, logs in, logs out other devices, single use', () => scenarioPasswordReset(browser, origin));
+    await check('account deletion: wrong password rejected, right one wipes account + local data, feedback anonymized', () => scenarioAccountDeletion(browser, origin));
 
     console.log('\nTaking screenshots...');
     await takeScreenshots(browser, origin);
