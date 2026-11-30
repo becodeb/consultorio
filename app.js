@@ -687,14 +687,125 @@ function removeChange(db, changeId) {
 
 /** Marks/updates attendance for one occurrence. Price is frozen at the patient's current price. */
 function markAttendance(db, patientId, date, time, status) {
-  db.attendance = db.attendance.filter(a => !(a.patientId === patientId && a.date === date && a.time === time));
+  const prev = db.attendance.find(a => a.patientId === patientId && a.date === date && a.time === time);
+  db.attendance = db.attendance.filter(a => a !== prev);
   const p = findPatient(db, patientId);
   const price = status === 'present' ? (p ? priceOn(p, date) : 0) : 0;
-  db.attendance.push({ id: uid(), patientId, date, time: time || '', status, price });
+  const rec = { id: uid(), patientId, date, time: time || '', status, price };
+  if (status === 'present' && prev && prev.note) rec.note = prev.note; // a session note survives a re-mark
+  db.attendance.push(rec);
+}
+
+function findAttendance(db, patientId, date, time) {
+  return db.attendance.find(a => a.patientId === patientId && a.date === date && a.time === (time || ''));
 }
 
 function unmarkAttendance(db, patientId, date, time) {
   db.attendance = db.attendance.filter(a => !(a.patientId === patientId && a.date === date && a.time === time));
+}
+
+/* ---------- patient file, WhatsApp, statements, CSV (pure; no DOM) ---------- */
+
+const NOTE_MAX = 2000;
+
+/** Lowercase, accent-free key for the Pacientes search. */
+function searchKey(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+}
+
+/** Digits for a wa.me link from a free-typed Argentine phone, or '' when unusable.
+ *  "0351 15 555-1234" -> 5493515551234 · "+54 9 11 2345-6789" -> 5491123456789 ·
+ *  "11 2345 6789" -> 5491123456789 · "+54 11 2345 6789" -> 5491123456789 (WhatsApp needs
+ *  the mobile 9). Any other number that already starts with 54 is kept as typed. */
+function normalizeWaPhone(raw) {
+  let d = String(raw || '').replace(/\D/g, '');
+  if (d.startsWith('0')) d = d.slice(1); // trunk prefix
+  if (d.length < 8) return '';
+  if (d.startsWith('54') && !d.startsWith('549') && d.length === 12) return '549' + d.slice(2);
+  if (d.startsWith('54')) return d;
+  if (d.length === 12) {
+    // Old mobile format: area code (2-4 digits) + "15" + subscriber number = 10 digits without the 15.
+    for (const i of [2, 3, 4]) {
+      if (d.slice(i, i + 2) === '15') { d = d.slice(0, i) + d.slice(i + 2); break; }
+    }
+  }
+  return '549' + d;
+}
+
+function waLink(phone, text) {
+  const digits = normalizeWaPhone(phone);
+  return `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
+}
+
+function firstWord(s) { return String(s || '').trim().split(/\s+/)[0] || ''; }
+
+/** The reminder message for one appointment. `occ` is { date, time }. */
+function reminderText(db, patient, occ) {
+  const guardian = firstWord(patient.contact && patient.contact.guardian);
+  const d = dateFromIso(occ.date);
+  const profile = (db.settings && db.settings.name) || '';
+  return `Hola${guardian ? ' ' + guardian : ''}! Te recuerdo el turno de ${firstWord(patient.name)} el ${DAYS[d.getDay()].toLowerCase()} ${d.getDate()}/${d.getMonth() + 1} a las ${occ.time}.${profile ? ' — ' + profile : ''}`;
+}
+
+/** The patient's next non-cancelled occurrence from `now` on (within 4 weeks), or null. */
+function nextReminderOccurrence(db, patientId, now) {
+  const todayIso = iso(now), hm = nowHM(now);
+  return upcomingOccurrences(db, patientId, todayIso, 28)
+    .find(o => o.kind !== 'cancelled' && o.time && (o.date > todayIso || o.time >= hm)) || null;
+}
+
+/** Plain-text monthly statement for one patient. `prefix` is "YYYY-MM". Absences carry no
+ *  price (markAttendance freezes 0), so only present sessions are listed and charged. */
+function buildStatement(db, patientId, prefix) {
+  const p = findPatient(db, patientId);
+  if (!p) return '';
+  const [y, m] = prefix.split('-').map(Number);
+  const sessions = db.attendance
+    .filter(a => a.patientId === patientId && a.status === 'present' && a.date.startsWith(prefix))
+    .sort((a, b) => a.date.localeCompare(b.date) || (a.time || '').localeCompare(b.time || ''));
+  const total = sessions.reduce((t, a) => t + a.price, 0);
+  const paid = db.payments
+    .filter(x => x.patientId === patientId && x.date.startsWith(prefix))
+    .reduce((t, x) => t + x.amount, 0);
+  const balance = balanceOf(db, patientId);
+  const days = sessions.map(a => describeDateShort(a.date)).join(', ');
+  const lines = [
+    `Resumen de ${MONTHS[m - 1]} ${y} — ${p.name}`,
+    `Sesiones: ${sessions.length}${days ? ` (${days})` : ''}`,
+    `Total: ${moneyFmt(total)}`,
+    `Pagos del mes: ${moneyFmt(paid)}`,
+    balance < 0 ? `Saldo a favor: ${moneyFmt(-balance)}` : `Saldo pendiente: ${moneyFmt(balance)}`,
+  ];
+  const who = [db.settings && db.settings.name, db.settings && db.settings.profession].filter(Boolean).join(' — ');
+  if (who) lines.push(who);
+  return lines.join('\n');
+}
+
+/** One CSV cell: quoted when needed, and neutralized against spreadsheet formula injection. */
+function csvCell(v) {
+  let t = String(v == null ? '' : v);
+  if (/^[=+\-@\t\r]/.test(t)) t = "'" + t;
+  return /[;"\r\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+}
+
+/** Month export for the accountant: semicolon-separated, UTF-8 BOM, one row per session,
+ *  absence and payment. Only payment notes are included — never clinical session notes. */
+function buildMonthCsv(db, prefix) {
+  const name = id => { const p = findPatient(db, id); return p ? p.name : ''; };
+  const rows = [];
+  for (const a of db.attendance) {
+    if (!a.date.startsWith(prefix)) continue;
+    const present = a.status === 'present';
+    rows.push({ date: a.date, sort: a.time || '', cells: [a.date, name(a.patientId), present ? 'Sesión' : 'Ausencia', present ? Math.round(a.price) : 0, ''] });
+  }
+  for (const x of db.payments) {
+    if (!x.date.startsWith(prefix)) continue;
+    rows.push({ date: x.date, sort: '99:99', cells: [x.date, name(x.patientId), 'Pago', Math.round(x.amount), x.note || ''] });
+  }
+  rows.sort((a, b) => a.date.localeCompare(b.date) || a.sort.localeCompare(b.sort));
+  const lines = [['fecha', 'paciente', 'tipo', 'importe', 'nota'].join(';')]
+    .concat(rows.map(r => r.cells.map(csvCell).join(';')));
+  return { count: rows.length, text: '\uFEFF' + lines.join('\r\n') + '\r\n' };
 }
 
 function nextColor(db) { return PALETTE[db.patients.length % PALETTE.length]; }
@@ -710,6 +821,7 @@ const state = {
   week: mondayOf(new Date()),
   month: firstOfMonth(new Date()),
   editing: null,
+  patientSearch: '',
 };
 let db = null;
 let userId = null;
@@ -1007,8 +1119,10 @@ function apptRowHtml(a) {
     ? `<div class="moved-badge"><span class="moved-pill">Reprogramado</span> antes ${DAY_SHORT[weekdayOf(a.moved.fromDate)]} ${a.moved.fromTime}</div>`
     : '';
   let payHtml = '';
+  let noteHtml = '';
   if (status === 'present') {
     const attRec = db.attendance.find(x => x.patientId === a.patientId && x.date === a.date && x.time === a.time);
+    noteHtml = `<button type="button" class="link-btn" data-act="note" data-id="${p.id}" data-time="${a.time}" aria-label="Nota de la sesión de ${esc(p.name)}">${attRec && attRec.note ? 'Nota ✓' : 'Nota'}</button>`;
     const sessionPrice = attRec ? attRec.price : priceOn(p, a.date);
     const paidToday = db.payments.some(x => x.patientId === a.patientId && x.date === a.date);
     payHtml = paidToday
@@ -1020,7 +1134,7 @@ function apptRowHtml(a) {
        <button class="btn-mark novino" data-act="mark" data-status="absent" data-id="${p.id}" data-time="${a.time}">${XICON}No vino</button>`
     : `<span class="chip ${status}">${status === 'present' ? 'Vino' : 'No vino'}</span>
        <button class="btn ghost small" data-act="undo" data-id="${p.id}" data-time="${a.time}">Deshacer</button>
-       ${payHtml}`;
+       ${noteHtml}${payHtml}`;
   return `<li class="row appt ${rowClass} ${a.moved ? 'moved' : ''}">
     <div class="row-main">
       <span class="dot" style="background:${p.color}"></span>
@@ -1241,22 +1355,39 @@ function upcomingMarkerHtml(p, todayIso) {
   return html;
 }
 
+function patientRowsHtml(list, todayIso) {
+  return list.map(p => `<li>
+      <button class="row" data-act="edit" data-id="${p.id}">
+        <span class="who"><span class="name">${esc(p.name)}</span>
+          <div class="sub">${scheduleText(p)}</div>${upcomingMarkerHtml(p, todayIso)}</span>
+        <span class="amount">${moneyFmt(priceOn(p, todayIso))}</span>
+      </button></li>`).join('');
+}
+
+/** Rows of the Pacientes list for the current search (empty search = everyone). */
+function patientListHtml(active, query) {
+  const q = searchKey(query);
+  const list = q ? active.filter(p => searchKey(p.name).includes(q)) : active;
+  return list.length
+    ? patientRowsHtml(list, iso(new Date()))
+    : '<li class="empty">Ningún paciente coincide.</li>';
+}
+
 function renderPacientes() {
   const active = db.patients.filter(p => p.active).sort(byName);
   const archived = db.patients.filter(p => !p.active).sort(byName);
+  const showSearch = active.length > 6;
+  if (!showSearch) state.patientSearch = '';
 
   let html = `<div class="period" style="justify-content:center"><h1>Pacientes</h1></div>
     <button class="btn primary wide" data-act="new">Agregar paciente</button>
     <div style="height:16px"></div>`;
 
   if (active.length) {
-    const todayIso = iso(new Date());
-    html += '<ul class="list">' + active.map(p => `<li>
-      <button class="row" data-act="edit" data-id="${p.id}">
-        <span class="who"><span class="name">${esc(p.name)}</span>
-          <div class="sub">${scheduleText(p)}</div>${upcomingMarkerHtml(p, todayIso)}</span>
-        <span class="amount">${moneyFmt(priceOn(p, todayIso))}</span>
-      </button></li>`).join('') + '</ul>';
+    if (showSearch) {
+      html += `<div class="search-field"><input type="search" id="patient-search" placeholder="Buscar paciente" aria-label="Buscar paciente" autocomplete="off" value="${esc(state.patientSearch || '')}"></div>`;
+    }
+    html += '<ul class="list" id="patients-list">' + patientListHtml(active, state.patientSearch) + '</ul>';
   } else {
     html += '<div class="empty">Todavía no hay pacientes.</div>';
   }
@@ -1271,6 +1402,14 @@ function renderPacientes() {
 
   app.innerHTML = html;
 }
+
+// Live filter: only the list is rebuilt, so the input keeps focus and caret.
+app.addEventListener('input', e => {
+  if (e.target.id !== 'patient-search') return;
+  state.patientSearch = e.target.value;
+  document.getElementById('patients-list').innerHTML =
+    patientListHtml(db.patients.filter(p => p.active).sort(byName), state.patientSearch);
+});
 
 function balanceChip(balance) {
   if (balance > 0) return { cls: 'debe', text: `Debe ${moneyFmt(balance)}` };
@@ -1326,6 +1465,7 @@ function renderCuentas() {
   } else {
     html += '<div class="empty">No hay pacientes.</div>';
   }
+  html += '<div class="backup"><button type="button" class="btn ghost small" data-act="export-csv">Exportar mes (CSV)</button></div>';
   app.innerHTML = html;
 }
 
@@ -1510,11 +1650,22 @@ function openEditor(p) {
   document.getElementById('sessions-toggle').hidden = !p;
   document.getElementById('sessions-section').hidden = true;
   document.getElementById('sessions-add-fields').hidden = true;
+  const contact = (p && p.contact) || {};
+  form.elements.guardian.value = contact.guardian || '';
+  form.elements.phone.value = contact.phone || '';
+  form.elements.notes.value = (p && p.notes) || '';
+  setContactOpen(!!(contact.guardian || contact.phone || (p && p.notes)));
   renderUpcomingSessions(p ? p.id : null);
   editor.showModal();
   if (!p) form.elements.patientName.focus();
 }
 
+function setContactOpen(open) {
+  document.getElementById('contact-section').hidden = !open;
+  document.getElementById('contact-toggle').setAttribute('aria-expanded', String(open));
+}
+document.getElementById('contact-toggle').onclick = () =>
+  setContactOpen(document.getElementById('contact-section').hidden);
 document.getElementById('add-slot').onclick = () => slotRow();
 document.getElementById('cancel').onclick = () => editor.close();
 document.getElementById('sessions-toggle').onclick = () => {
@@ -1598,6 +1749,18 @@ form.addEventListener('submit', e => {
   } else {
     patient.name = name;
   }
+  // Optional patient file; blank values are omitted, never stored as empty strings.
+  const guardian = cleanText(form.elements.guardian.value, 80);
+  const phone = cleanText(form.elements.phone.value, 30);
+  const notes = form.elements.notes.value.replace(/\r\n/g, '\n').trim().slice(0, NOTE_MAX);
+  if (guardian || phone) {
+    patient.contact = {};
+    if (guardian) patient.contact.guardian = guardian;
+    if (phone) patient.contact.phone = phone;
+  } else {
+    delete patient.contact;
+  }
+  if (notes) patient.notes = notes; else delete patient.notes;
   setScheduleFrom(patient, scheduleFrom, schedule);
   if (existing && priceFrom < todayIso) {
     // Retroactive price: same path as the price history editor, so already-marked
@@ -1637,8 +1800,15 @@ app.addEventListener('click', e => {
     markAttendance(db, id, date, el.dataset.time || '', el.dataset.status);
     save(); render();
   } else if (act === 'undo') {
+    const rec = findAttendance(db, id, date, el.dataset.time);
+    if (rec && rec.note && !confirm('Esta sesión tiene una nota. ¿Deshacer igual?')) return;
     unmarkAttendance(db, id, date, el.dataset.time || '');
     save(); render();
+  } else if (act === 'note') {
+    const rec = findAttendance(db, id, date, el.dataset.time);
+    if (rec) openNoteSheet(rec);
+  } else if (act === 'export-csv') {
+    exportMonthCsv();
   } else if (act === 'reprogramar') {
     openReschedule(id, date, el.dataset.time || '');
   } else if (act === 'quick-pay') {
@@ -1831,6 +2001,9 @@ function openReschedule(patientId, date, time, opts = {}) {
   document.getElementById('reschedule-choices').hidden = directOnce;
   document.getElementById('reschedule-once-fields').hidden = !directOnce;
   document.getElementById('reschedule-confirm').hidden = !directOnce;
+  // Reminder only for a not-yet-marked session of a patient with a usable phone.
+  document.querySelector('#reschedule-choices [data-choice="remind"]').hidden =
+    directOnce || !time || !p || !normalizeWaPhone(p.contact && p.contact.phone) || !!findAttendance(db, patientId, date, time);
   rescheduleForm.elements.toDate.value = date;
   rescheduleTimePicker.value = time || '16:00';
   reschedule.showModal();
@@ -1852,6 +2025,11 @@ reschedule.addEventListener('click', e => {
     if (!confirm('¿Cancelar esta sesión?')) return;
     cancelOccurrence(db, rescheduleCtx.patientId, rescheduleCtx.date);
     save(); reschedule.close(); refreshAfterRescheduleMutation(); render(); toast('Sesión cancelada');
+  } else if (choice.dataset.choice === 'remind') {
+    const p = findPatient(db, rescheduleCtx.patientId);
+    if (!p) return;
+    openWhatsApp(waLink(p.contact && p.contact.phone, reminderText(db, p, rescheduleCtx)));
+    reschedule.close();
   } else if (choice.dataset.choice === 'fixed') {
     const p = findPatient(db, rescheduleCtx.patientId);
     reschedule.close();
@@ -1996,10 +2174,139 @@ function openAccountsSheet(patientId) {
   }
   document.getElementById('quick-amounts').innerHTML = quickHtml;
 
+  const contact = p.contact || {};
+  const contactEl = document.getElementById('accounts-contact');
+  const parts = [];
+  if (contact.guardian) parts.push(`Responsable: ${esc(contact.guardian)}`);
+  if (contact.phone) parts.push(`<span class="nowrap">Tel.: ${esc(contact.phone)}</span>`);
+  contactEl.innerHTML = parts.join(' · ');
+  contactEl.hidden = !parts.length;
+  document.getElementById('accounts-remind').hidden = !normalizeWaPhone(contact.phone);
+  document.getElementById('statement-panel').hidden = true;
+  sessionsLogLimit = SESSIONS_LOG_PAGE;
+  setSessionsLogOpen(false);
+
   renderAccountsHistory(patientId);
+  renderSessionsLog(patientId);
   renderPriceHistory(patientId);
   renderScheduleHistory(patientId);
   accountsSheet.showModal();
+}
+
+/* ---------- WhatsApp, statement, sessions log, note sheet, CSV ---------- */
+function openWhatsApp(url) { window.open(url, '_blank', 'noopener'); }
+
+document.getElementById('accounts-remind').onclick = () => {
+  const p = findPatient(db, accountsPatientId);
+  if (!p) return;
+  const occ = nextReminderOccurrence(db, p.id, new Date());
+  if (!occ) { toast('No hay un turno próximo para recordar'); return; }
+  openWhatsApp(waLink(p.contact && p.contact.phone, reminderText(db, p, occ)));
+};
+
+const statementText = document.getElementById('statement-text');
+document.getElementById('accounts-statement').onclick = () => {
+  const panel = document.getElementById('statement-panel');
+  if (!panel.hidden) { panel.hidden = true; return; }
+  statementText.value = buildStatement(db, accountsPatientId, iso(state.month).slice(0, 7));
+  panel.hidden = false;
+};
+document.getElementById('statement-wa').onclick = () => {
+  const p = findPatient(db, accountsPatientId);
+  openWhatsApp(waLink(p && p.contact && p.contact.phone, statementText.value));
+};
+document.getElementById('statement-copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(statementText.value);
+  } catch {
+    statementText.select();
+    try { document.execCommand('copy'); } catch { toast('No pude copiar. Seleccioná el texto y copialo.'); return; }
+  }
+  toast('Resumen copiado');
+};
+
+const SESSIONS_LOG_PAGE = 30;
+let sessionsLogLimit = SESSIONS_LOG_PAGE;
+function setSessionsLogOpen(open) {
+  document.getElementById('sessions-log').hidden = !open;
+  document.getElementById('sessions-log-toggle').setAttribute('aria-expanded', String(open));
+}
+document.getElementById('sessions-log-toggle').onclick = () =>
+  setSessionsLogOpen(document.getElementById('sessions-log').hidden);
+
+/** The patient's present/absent sessions, newest first, with their notes. */
+function renderSessionsLog(patientId) {
+  const p = findPatient(db, patientId);
+  const el = document.getElementById('sessions-log');
+  if (!p) { el.innerHTML = ''; return; }
+  const all = db.attendance
+    .filter(a => a.patientId === patientId)
+    .sort((a, b) => b.date.localeCompare(a.date) || (b.time || '').localeCompare(a.time || ''));
+  const shown = all.slice(0, sessionsLogLimit);
+  let html = p.notes ? `<div class="log-general-notes">${esc(p.notes)}</div>` : '';
+  html += shown.length
+    ? '<ul class="list small-list">' + shown.map(a => {
+      const present = a.status === 'present';
+      return `<li class="row">
+        <span class="who"><span class="name">${describeDate(a.date)}${a.time ? ' ' + a.time : ''}</span>
+          <span class="log-status ${a.status}">${present ? 'Vino' : 'No vino'}</span>
+          ${a.note ? `<div class="log-note">${esc(a.note)}</div>` : ''}
+          ${present ? `<button type="button" class="link-btn" data-act="edit-note" data-att="${a.id}">${a.note ? 'Editar nota' : 'Agregar nota'}</button>` : ''}</span>
+        ${present ? `<span class="amount">${moneyFmt(a.price)}</span>` : ''}
+      </li>`;
+    }).join('') + '</ul>'
+    : '<div class="empty small">Sin sesiones</div>';
+  if (all.length > shown.length) html += '<button type="button" class="link-btn" data-act="log-more">Ver más</button>';
+  el.innerHTML = html;
+}
+
+document.getElementById('sessions-log').addEventListener('click', e => {
+  const b = e.target.closest('[data-act]');
+  if (!b || !accountsPatientId) return;
+  if (b.dataset.act === 'log-more') {
+    sessionsLogLimit += SESSIONS_LOG_PAGE;
+    renderSessionsLog(accountsPatientId);
+  } else if (b.dataset.act === 'edit-note') {
+    const rec = db.attendance.find(a => a.id === b.dataset.att);
+    if (rec) openNoteSheet(rec);
+  }
+});
+
+const noteSheet = document.getElementById('note-sheet');
+const noteForm = document.getElementById('note-form');
+let noteAttId = null;
+function openNoteSheet(att) {
+  const p = findPatient(db, att.patientId);
+  noteAttId = att.id;
+  document.getElementById('note-who').textContent =
+    `${p ? p.name : ''} · ${describeDate(att.date)}${att.time ? ' ' + att.time : ''}`;
+  noteForm.elements.note.value = att.note || '';
+  noteSheet.showModal();
+  noteForm.elements.note.focus();
+}
+document.getElementById('note-cancel').onclick = () => noteSheet.close();
+noteForm.addEventListener('submit', e => {
+  e.preventDefault();
+  const rec = db.attendance.find(a => a.id === noteAttId);
+  if (!rec) { noteSheet.close(); return; }
+  const note = noteForm.elements.note.value.replace(/\r\n/g, '\n').trim().slice(0, NOTE_MAX);
+  if (note) rec.note = note; else delete rec.note;
+  save();
+  noteSheet.close();
+  if (accountsSheet.open) renderSessionsLog(rec.patientId);
+  render();
+  toast(note ? 'Nota guardada' : 'Nota borrada');
+});
+
+function exportMonthCsv() {
+  const prefix = iso(state.month).slice(0, 7);
+  const { count, text } = buildMonthCsv(db, prefix);
+  if (!count) { toast('No hay movimientos este mes'); return; }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }));
+  a.download = `consultorio-${prefix}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
 document.getElementById('quick-amounts').addEventListener('click', e => {

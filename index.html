@@ -106,6 +106,18 @@
       <input type="date" name="scheduleFrom">
     </label>
     <div id="schedule-upcoming" class="upcoming-list"></div>
+    <button type="button" class="link-btn" id="contact-toggle" aria-expanded="false">Datos de contacto y notas</button>
+    <div class="from-field" id="contact-section" hidden>
+      <label>Responsable
+        <input name="guardian" autocomplete="off" maxlength="80" placeholder="Ej.: Ana (mamá)">
+      </label>
+      <label>Teléfono / WhatsApp
+        <input name="phone" type="tel" inputmode="tel" autocomplete="off" maxlength="30">
+      </label>
+      <label>Notas
+        <textarea name="notes" rows="4" maxlength="2000" placeholder="Notas generales sobre el paciente"></textarea>
+      </label>
+    </div>
     <div class="dialog-actions">
       <button type="button" class="btn ghost" id="cancel">Cancelar</button>
       <button type="submit" class="btn primary">Guardar</button>
@@ -155,6 +167,7 @@
       <button type="button" class="btn wide" data-choice="once">Solo esta vez…</button>
       <button type="button" class="btn wide" style="color:var(--danger)" data-choice="cancel">Cancelar esta sesión</button>
       <button type="button" class="btn wide ghost" data-choice="fixed">Cambiar horario fijo</button>
+      <button type="button" class="btn wide ghost" data-choice="remind" hidden>Recordar por WhatsApp</button>
     </div>
     <div id="reschedule-once-fields" hidden style="margin-top:16px">
       <label>Nueva fecha <input type="date" name="toDate"></label>
@@ -172,6 +185,18 @@
   <div class="sheet-inner">
     <h2 id="accounts-title"></h2>
     <div class="accounts-balance" id="accounts-balance"></div>
+    <div id="accounts-contact" class="sub" hidden></div>
+    <div class="accounts-tools">
+      <button type="button" class="link-btn" id="accounts-remind" hidden>Recordar turno</button>
+      <button type="button" class="link-btn" id="accounts-statement">Resumen del mes</button>
+    </div>
+    <div class="statement" id="statement-panel" hidden>
+      <textarea id="statement-text" rows="7" readonly aria-label="Resumen del mes"></textarea>
+      <div class="statement-actions">
+        <button type="button" class="btn small" id="statement-wa">Enviar por WhatsApp</button>
+        <button type="button" class="btn small" id="statement-copy">Copiar</button>
+      </div>
+    </div>
     <form id="payment-form">
       <label>Monto
         <input type="number" name="amount" inputmode="numeric" min="0" step="1" required>
@@ -182,12 +207,29 @@
       <button type="submit" class="btn primary wide">Registrar pago</button>
     </form>
     <div id="accounts-history"></div>
+    <button type="button" class="link-btn" id="sessions-log-toggle" aria-expanded="false">Sesiones y notas</button>
+    <div id="sessions-log" hidden></div>
     <div id="accounts-price-history"></div>
     <div id="accounts-schedule-history"></div>
     <div class="dialog-actions">
       <button type="button" class="btn ghost" id="accounts-close">Cerrar</button>
     </div>
   </div>
+</dialog>
+
+<dialog id="note-sheet">
+  <form id="note-form" autocomplete="off">
+    <h2>Nota de la sesión</h2>
+    <p class="sub" id="note-who"></p>
+    <label>Nota
+      <textarea name="note" rows="6" maxlength="2000"></textarea>
+    </label>
+    <p class="field-hint">Solo la ves vos: no se envía al asistente ni sale en la exportación.</p>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost" id="note-cancel">Cancelar</button>
+      <button type="submit" class="btn primary">Guardar</button>
+    </div>
+  </form>
 </dialog>
 
 <datalist id="profession-list">

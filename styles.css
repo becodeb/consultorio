@@ -433,7 +433,7 @@ details.archived .list { margin-top: 8px; }
 .auth-benefits { display: none; }
 .auth-view.signup .auth-benefits { display: grid; }
 dialog textarea {
-  width: 100%; margin-top: 6px; padding: 12px; font-weight: 400; resize: vertical;
+  width: 100%; margin-top: 6px; padding: 12px; font: inherit; font-weight: 400; line-height: 1.45; color: var(--ink); resize: vertical;
   border: 1px solid var(--line); border-radius: 12px; background: var(--surface);
 }
 
@@ -567,3 +567,27 @@ dialog h2 { margin: 0 0 18px; font: 700 24px/1.2 var(--display); }
 .session-row { gap: 8px; padding: 10px 12px; }
 .session-row .name { white-space: nowrap; }
 .session-row .btn.small { padding: 6px 8px; flex: none; }
+
+/* Patient file: contact/notes, session notes, statement, search */
+#contact-toggle, #sessions-log-toggle { display: block; margin-top: 6px; }
+#contact-section label { display: block; margin-bottom: 10px; font-weight: 700; }
+#contact-section input, #contact-section textarea { font-weight: 400; margin-top: 6px; }
+#accounts-contact { margin: -6px 4px 8px; text-align: center; overflow-wrap: anywhere; }
+.accounts-tools { display: flex; gap: 16px; flex-wrap: wrap; justify-content: center; margin-bottom: 8px; }
+.accounts-tools .link-btn { margin: 0; padding: 6px 0; }
+.accounts-tools .link-btn[hidden] { display: none; }
+.statement { margin-bottom: 16px; }
+.statement textarea { margin-top: 0; font: inherit; font-size: 14px; line-height: 1.4; background: var(--paper); }
+.statement-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+#sessions-log { margin-bottom: 12px; }
+#sessions-log[hidden] { display: none; }
+.log-note { margin-top: 4px; font-size: 14px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-general-notes { margin: 0 0 10px; padding: 10px 12px; font-size: 14px; border-radius: 12px; background: var(--paper); white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-status { font-weight: 700; font-size: 13px; }
+.log-status.present { color: var(--vino-fg); }
+.log-status.absent { color: var(--novino-fg); }
+.small-list .row .link-btn { margin: 0; padding: 2px 0; flex: none; }
+.row-actions .link-btn { margin: 0; padding: 6px 4px; }
+#note-sheet textarea { font-weight: 400; }
+.search-field { margin: 0 0 12px; }
+.nowrap { white-space: nowrap; }

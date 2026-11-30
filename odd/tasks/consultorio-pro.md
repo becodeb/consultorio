@@ -48,10 +48,10 @@ feedback channel.
       chars + current view), sqlite table `feedback`; admin `GET /api/admin/feedback` and
       `PATCH /api/admin/feedback/:id` behind `ADMIN_TOKEN` bearer; local script
       `consultorio-mejoras` to list and mark them.
-- [ ] T3 Patient file: optional contact (responsable, phone) and general notes in the
+- [x] T3 Patient file: optional contact (responsable, phone) and general notes in the
       editor; WhatsApp reminder button for the next session; per-session notes on marked
       sessions, listed in the patient file. Search box in Pacientes when > 6 patients.
-- [ ] T4 Monthly statement per patient (share by WhatsApp / copy) from the accounts sheet,
+- [x] T4 Monthly statement per patient (share by WhatsApp / copy) from the accounts sheet,
       and month CSV export from Cuentas.
 - [ ] T5 Tests for the new flows, screenshots, merge, deploy, verify in production.
 
@@ -68,3 +68,10 @@ feedback channel.
   reviewed by hand (login, signup, welcome, empty Hoy, settings).
   Note: the Pi rebooted at 21:47 mid-task; a first writer's partial work survived in the
   tree and the second writer completed it.
+- T3+T4 done (route: delegated direct, writer trigger: 4 files). Contact + notes in a
+  collapsed editor section; WhatsApp reminder in the accounts sheet and in the reschedule
+  sheet (no new Hoy button); per-session notes ("Nota" on present rows, `#note-sheet`,
+  Deshacer confirms when a note exists); "Sesiones y notas" log in the accounts sheet;
+  "Resumen del mes" (WhatsApp/copy); "Exportar mes (CSV)" without clinical notes; search
+  above 6 patients. Parent fixes: `+54 11 …` now gets the mobile 9; textarea font; phone
+  no-wrap. Checks: e2e 27/27 PASS; screens reviewed light + dark.

@@ -1589,6 +1589,333 @@ async function scenarioPromptProfession(browser, origin) {
   }
 }
 
+/* ---------- patient file, WhatsApp, session notes, statements, CSV, search ---------- */
+
+/** Seed with the optional profile + patient-file fields these scenarios exercise. */
+function buildProSeed() {
+  const seed = buildSeed();
+  seed.settings = { sessionMinutes: 45, name: 'Dra. Paz', profession: 'Psicóloga' };
+  seed.attendance.find(a => a.id === 'att1').note = 'NOTA-CLINICA';
+  return seed;
+}
+
+async function stubWindowOpen(page) {
+  await page.evaluate(() => { window.__wa = []; window.open = u => { window.__wa.push(String(u)); return null; }; });
+}
+const lastOpened = page => page.evaluate(() => window.__wa[window.__wa.length - 1] || '');
+
+async function scenarioPatientFile(browser, origin) {
+  const { context, page } = await freshPage(browser);
+  try {
+    await signup(page, origin, nextEmail('pfile'));
+    await seedServer(page, buildProSeed());
+    await goToView(page, 'pacientes');
+    await page.click('button[data-act="edit"][data-id="p1"]');
+    await page.waitForSelector('#editor[open]');
+    assertTrue(!(await page.locator('#contact-section').isVisible()), 'contact section starts collapsed when nothing is set');
+    await page.click('#contact-toggle');
+    assertTrue(await page.locator('#contact-section').isVisible(), 'the toggle opens the section');
+    await page.fill('#editor-form [name="guardian"]', 'Zulema (abuela)');
+    await page.fill('#editor-form [name="phone"]', '351 555-9876');
+    await page.fill('#editor-form [name="notes"]', 'SECRETO-NOTA\nsegunda línea');
+    await page.click('#editor-form button[type="submit"]');
+    await page.waitForSelector('#editor:not([open])', { state: 'attached' });
+    await page.waitForTimeout(800);
+    let p1 = (await readServerData(page)).data.patients.find(p => p.id === 'p1');
+    assertEqual(JSON.stringify(p1.contact), JSON.stringify({ guardian: 'Zulema (abuela)', phone: '351 555-9876' }), 'contact is stored on the patient');
+    assertEqual(p1.notes, 'SECRETO-NOTA\nsegunda línea', 'notes keep their line break');
+    assertEqual(p1.schedules.length, 1, 'saving contact does not touch the schedule history');
+    assertEqual(p1.prices.length, 1, 'saving contact does not touch the price history');
+
+    // Reopen: values come back and the section is open because something is set.
+    await page.click('button[data-act="edit"][data-id="p1"]');
+    await page.waitForSelector('#editor[open]');
+    assertTrue(await page.locator('#contact-section').isVisible(), 'section opens by itself when data exists');
+    assertEqual(await page.inputValue('#editor-form [name="phone"]'), '351 555-9876', 'phone is reloaded');
+    // Another patient without data stays collapsed.
+    await page.click('#cancel');
+    await page.click('button[data-act="edit"][data-id="p2"]');
+    await page.waitForSelector('#editor[open]');
+    assertTrue(!(await page.locator('#contact-section').isVisible()), 'a patient without data stays collapsed');
+    await page.click('#cancel');
+
+    // None of it, nor the session note, reaches the assistant.
+    let captured = null;
+    await page.route('**/api/voice', async route => {
+      captured = route.request().postDataJSON();
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ actions: [], reply: 'ok' }) });
+    });
+    await page.click('#mic-fab');
+    await page.waitForSelector('#voice-sheet[open]');
+    await page.fill('#voice-text-input', 'qué tengo hoy');
+    await page.click('#voice-text-form button[type="submit"]');
+    await page.waitForFunction(() => (document.querySelector('#voice-chat')?.textContent || '').includes('ok'));
+    const sent = JSON.stringify(captured);
+    for (const secret of ['Zulema', '555-9876', 'SECRETO-NOTA', 'NOTA-CLINICA', 'guardian', 'contact']) {
+      assertTrue(!sent.includes(secret), `the voice request must not carry "${secret}"`);
+    }
+    await page.click('#voice-close');
+
+    // Blank values are omitted again, not stored as empty strings.
+    await page.click('button[data-act="edit"][data-id="p1"]');
+    await page.waitForSelector('#editor[open]');
+    await page.fill('#editor-form [name="guardian"]', '');
+    await page.fill('#editor-form [name="phone"]', '  ');
+    await page.fill('#editor-form [name="notes"]', '');
+    await page.click('#editor-form button[type="submit"]');
+    await page.waitForSelector('#editor:not([open])', { state: 'attached' });
+    await page.waitForTimeout(800);
+    p1 = (await readServerData(page)).data.patients.find(p => p.id === 'p1');
+    assertTrue(!('contact' in p1) && !('notes' in p1), 'cleared fields are omitted from the patient');
+  } finally {
+    await context.close();
+  }
+}
+
+async function scenarioWhatsApp(browser, origin) {
+  const { context, page } = await freshPage(browser);
+  try {
+    await signup(page, origin, nextEmail('wa'));
+    const seed = buildProSeed();
+    seed.patients.find(p => p.id === 'p5').contact = { guardian: 'Ana (mamá)', phone: '0351 15 555-1234' };
+    seed.patients.find(p => p.id === 'p1').contact = { phone: '11 2345 6789' };
+    await seedServer(page, seed);
+
+    const cases = await page.evaluate(() => [
+      '0351 15 555-1234', '+54 9 11 2345-6789', '11 2345 6789', '011 15 2345-6789', '54 11 2345 6789', 'abc', '',
+    ].map(v => normalizeWaPhone(v)));
+    assertEqual(JSON.stringify(cases), JSON.stringify(['5493515551234', '5491123456789', '5491123456789', '5491123456789', '5491123456789', '', '']), 'phone normalizer');
+
+    await stubWindowOpen(page);
+    // Accounts sheet: next occurrence of Lucía after Mon 28/9 14:10 is Wed 30/9 09:30.
+    await goToView(page, 'cuentas');
+    await page.click('[data-act="patient-accounts"][data-id="p5"]');
+    await page.waitForSelector('#accounts-sheet[open]');
+    assertTrue((await page.locator('#accounts-contact').innerText()).includes('Ana (mamá)'), 'guardian shows at the top of the accounts sheet');
+    await page.click('#accounts-remind');
+    let url = new URL(await lastOpened(page));
+    assertEqual(url.host + url.pathname, 'wa.me/5493515551234', 'reminder goes to the normalized number');
+    assertEqual(url.searchParams.get('text'), 'Hola Ana! Te recuerdo el turno de Lucía el miércoles 30/9 a las 09:30. — Dra. Paz', 'reminder text');
+    await page.click('#accounts-close');
+    await page.click('[data-act="patient-accounts"][data-id="p2"]');
+    await page.waitForSelector('#accounts-sheet[open]');
+    assertTrue(!(await page.locator('#accounts-remind').isVisible()), 'no reminder button without a phone');
+    await page.click('#accounts-close');
+
+    // Hoy: only for a not-yet-marked row of a patient with a phone, from the kebab sheet.
+    await goToView(page, 'hoy');
+    const martina = page.locator('li.row.appt', { hasText: 'Martina López' }).first();
+    await martina.locator('[data-act="reprogramar"]').click();
+    await page.waitForSelector('#reschedule[open]');
+    await page.click('#reschedule [data-choice="remind"]');
+    url = new URL(await lastOpened(page));
+    assertEqual(url.host + url.pathname, 'wa.me/5491123456789', 'Hoy reminder number');
+    assertEqual(url.searchParams.get('text'), 'Hola! Te recuerdo el turno de Martina el lunes 28/9 a las 14:00. — Dra. Paz', 'Hoy reminder text (no guardian)');
+    await page.waitForSelector('#reschedule:not([open])', { state: 'attached' });
+    const lucia = page.locator('li.row.appt', { hasText: 'Lucía Gómez' });
+    await lucia.locator('[data-act="reprogramar"]').click();
+    await page.waitForSelector('#reschedule[open]');
+    assertTrue(!(await page.locator('#reschedule [data-choice="remind"]').isVisible()), 'no reminder for an already-marked row');
+    await page.click('#reschedule-cancel');
+  } finally {
+    await context.close();
+  }
+}
+
+async function scenarioSessionNotes(browser, origin) {
+  const { context, page } = await freshPage(browser);
+  try {
+    await signup(page, origin, nextEmail('snotes'));
+    const seed = buildProSeed();
+    delete seed.attendance.find(a => a.id === 'att1').note;
+    seed.patients.find(p => p.id === 'p5').notes = 'Nota general de Lucía';
+    seed.patients.find(p => p.id === 'p5').contact = { guardian: 'Ana (mamá)', phone: '351 555-1234' };
+    for (let i = 0; i < 34; i++) {
+      seed.attendance.push({ id: `old${i}`, patientId: 'p5', date: iso(addDays(ANCHOR, -40 - i)), time: '09:00', status: 'present', price: 19000 });
+    }
+    await seedServer(page, seed);
+
+    const lucia = page.locator('li.row.appt', { hasText: 'Lucía Gómez' });
+    const tomas = page.locator('li.row.appt', { hasText: 'Tomás Fernández' });
+    assertEqual(await tomas.locator('[data-act="note"]').count(), 0, 'an absent row has no session note entry');
+    assertEqual((await lucia.locator('[data-act="note"]').innerText()).trim(), 'Nota', 'no note yet');
+    await lucia.locator('[data-act="note"]').click();
+    await page.waitForSelector('#note-sheet[open]');
+    assertTrue((await page.locator('#note-who').innerText()).includes('Lucía Gómez'), 'the sheet names the patient');
+    await page.fill('#note-form [name="note"]', 'Trabajó lectura de sílabas');
+    await page.click('#note-form button[type="submit"]');
+    await page.waitForSelector('#note-sheet:not([open])', { state: 'attached' });
+    assertEqual((await lucia.locator('[data-act="note"]').innerText()).trim(), 'Nota ✓', 'a note leaves an indicator');
+    await page.waitForTimeout(800);
+    let att = (await readServerData(page)).data.attendance.find(a => a.id === 'att1');
+    assertEqual(att.note, 'Trabajó lectura de sílabas', 'note is stored on the attendance');
+
+    await lucia.locator('[data-act="note"]').click();
+    await page.waitForSelector('#note-sheet[open]');
+    assertEqual(await page.inputValue('#note-form [name="note"]'), 'Trabajó lectura de sílabas', 'editing starts from the saved note');
+    await page.fill('#note-form [name="note"]', 'x'.repeat(2500));
+    await page.click('#note-form button[type="submit"]');
+    await page.waitForSelector('#note-sheet:not([open])', { state: 'attached' });
+    await page.waitForTimeout(800);
+    att = (await readServerData(page)).data.attendance.find(a => a.id === 'att1');
+    assertEqual(att.note.length, 2000, 'a note is capped at 2000 characters');
+    await lucia.locator('[data-act="note"]').click();
+    await page.waitForSelector('#note-sheet[open]');
+    await page.fill('#note-form [name="note"]', 'Cambió de tema: probó el tablero');
+    await page.click('#note-form button[type="submit"]');
+    await page.waitForSelector('#note-sheet:not([open])', { state: 'attached' });
+
+    // Patient file in the accounts sheet: contact, collapsible log, 30 + "Ver más".
+    await goToView(page, 'cuentas');
+    await page.click('[data-act="patient-accounts"][data-id="p5"]');
+    await page.waitForSelector('#accounts-sheet[open]');
+    assertTrue((await page.locator('#accounts-contact').innerText()).includes('351 555-1234'), 'phone shows at the top');
+    assertTrue(!(await page.locator('#sessions-log').isVisible()), 'the log starts collapsed');
+    await page.click('#sessions-log-toggle');
+    const log = page.locator('#sessions-log');
+    const text = await log.innerText();
+    assertTrue(text.includes('Cambió de tema: probó el tablero'), 'the note shows in the log');
+    assertTrue(text.includes('Nota general de Lucía'), 'the general note shows in the log');
+    assertEqual(await log.locator('li.row').count(), 30, 'the log shows 30 sessions first');
+    assertTrue(/^\s*Lun 28\/9/.test(await log.locator('li.row').first().innerText()), 'newest first');
+    await log.locator('[data-act="log-more"]').click();
+    assertEqual(await log.locator('li.row').count(), 38, 'Ver más shows the rest');
+    assertEqual(await log.locator('[data-act="log-more"]').count(), 0, 'no more button once everything is shown');
+    // Edit from the log.
+    await log.locator('[data-act="edit-note"]').first().click();
+    await page.waitForSelector('#note-sheet[open]');
+    await page.fill('#note-form [name="note"]', 'Editada desde el historial');
+    await page.click('#note-form button[type="submit"]');
+    await page.waitForSelector('#note-sheet:not([open])', { state: 'attached' });
+    assertTrue((await log.innerText()).includes('Editada desde el historial'), 'edit from the log refreshes it');
+    assertTrue(await page.locator('#accounts-sheet').evaluate(d => d.open), 'the accounts sheet stays open behind the note sheet');
+    await page.click('#accounts-close');
+
+    // Deshacer on a session with a note asks first.
+    await goToView(page, 'hoy');
+    const messages = [];
+    page.once('dialog', d => { messages.push(d.message()); d.dismiss(); });
+    await lucia.locator('[data-act="undo"]').click();
+    await page.waitForTimeout(200);
+    assertEqual(messages[0], 'Esta sesión tiene una nota. ¿Deshacer igual?', 'confirm text');
+    await assertClass(lucia, 'present', 'dismissing the confirm keeps the session');
+    page.once('dialog', d => d.accept());
+    await lucia.locator('[data-act="undo"]').click();
+    await page.waitForTimeout(200);
+    const cls = await lucia.getAttribute('class');
+    assertTrue(!cls.includes('present'), 'accepting removes the session');
+    // Without a note, no confirm at all.
+    await lucia.locator('[data-act="mark"][data-status="present"]').click();
+    let asked = false;
+    page.once('dialog', d => { asked = true; d.accept(); });
+    await lucia.locator('[data-act="undo"]').click();
+    await page.waitForTimeout(200);
+    assertTrue(!asked, 'a session without a note undoes without asking');
+  } finally {
+    await context.close();
+  }
+}
+
+async function scenarioStatementAndCsv(browser, origin) {
+  const { context, page } = await freshPage(browser);
+  try {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+    await signup(page, origin, nextEmail('stmt'));
+    const seed = buildProSeed();
+    seed.patients.find(p => p.id === 'p5').contact = { guardian: 'Ana (mamá)', phone: '0351 15 555-1234' };
+    seed.payments.push({ id: 'payL', patientId: 'p5', date: '2026-09-20', amount: 30000, note: 'efectivo; "señal"' });
+    seed.attendance.push({ id: 'absL', patientId: 'p5', date: '2026-09-22', time: '09:00', status: 'absent', price: 0 });
+    await seedServer(page, seed);
+    await stubWindowOpen(page);
+
+    await goToView(page, 'cuentas');
+    await page.click('[data-act="patient-accounts"][data-id="p5"]');
+    await page.waitForSelector('#accounts-sheet[open]');
+    await page.click('#accounts-statement');
+    const expected = [
+      'Resumen de septiembre 2026 — Lucía Gómez',
+      'Sesiones: 4 (7/9, 14/9, 21/9, 28/9)',
+      'Total: $76.000',
+      'Pagos del mes: $30.000',
+      'Saldo pendiente: $46.000',
+      'Dra. Paz — Psicóloga',
+    ].join('\n');
+    assertEqual(await page.inputValue('#statement-text'), expected, 'statement text (the absence is not charged)');
+    await page.click('#statement-wa');
+    const url = new URL(await lastOpened(page));
+    assertEqual(url.host + url.pathname, 'wa.me/5493515551234', 'statement goes to the patient number');
+    assertEqual(url.searchParams.get('text'), expected, 'statement is the WhatsApp text');
+    await page.click('#statement-copy');
+    await page.waitForTimeout(150);
+    assertEqual(await page.evaluate(() => navigator.clipboard.readText()), expected, 'Copiar puts the statement on the clipboard');
+    await page.click('#accounts-close');
+
+    // No phone: wa.me without a number so the user picks the contact. Previous month: no sessions.
+    await page.click('[data-act="month"][data-step="-1"]');
+    await page.click('[data-act="patient-accounts"][data-id="p2"]');
+    await page.waitForSelector('#accounts-sheet[open]');
+    await page.click('#accounts-statement');
+    const prev = await page.inputValue('#statement-text');
+    assertTrue(prev.startsWith('Resumen de agosto 2026 — Sofía Díaz\nSesiones: 0\nTotal: $0\nPagos del mes: $0\n'), 'previous month statement: ' + prev);
+    assertTrue(prev.includes('Saldo pendiente: $54.000'), 'the balance is the overall one');
+    await page.click('#statement-wa');
+    const bare = new URL(await lastOpened(page));
+    assertEqual(bare.host + bare.pathname, 'wa.me/', 'without a phone the number is left open');
+    await page.click('#accounts-close');
+    await page.click('[data-act="month"][data-step="1"]');
+
+    // CSV for September.
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('[data-act="export-csv"]'),
+    ]);
+    assertEqual(download.suggestedFilename(), 'consultorio-2026-09.csv', 'csv file name');
+    const csv = fs.readFileSync(await download.path(), 'utf8');
+    assertTrue(csv.startsWith('﻿fecha;paciente;tipo;importe;nota\r\n'), 'BOM + header');
+    const lines = csv.split('\r\n');
+    assertTrue(lines.includes('2026-09-28;Lucía Gómez;Sesión;19000;'), 'session row');
+    assertTrue(lines.includes('2026-09-28;Tomás Fernández;Ausencia;0;'), 'absence row');
+    assertTrue(lines.includes('2026-09-22;Lucía Gómez;Ausencia;0;'), 'second absence row');
+    assertTrue(lines.includes('2026-09-20;Lucía Gómez;Pago;30000;"efectivo; ""señal"""'), 'payment row with escaped note: ' + lines.filter(l => l.includes('Pago')).join(' | '));
+    assertTrue(!csv.includes('NOTA-CLINICA'), 'clinical session notes never leave in the export');
+    assertTrue(!csv.includes('Ana (mamá)') && !csv.includes('555-1234'), 'contact data is not exported');
+    const dates = lines.slice(1).filter(Boolean).map(l => l.slice(0, 10));
+    assertEqual(JSON.stringify(dates), JSON.stringify([...dates].sort()), 'rows are ordered by date');
+  } finally {
+    await context.close();
+  }
+}
+
+async function scenarioPatientSearch(browser, origin) {
+  const { context, page } = await freshPage(browser);
+  try {
+    await signup(page, origin, nextEmail('search'));
+    await seedServer(page, buildSeed()); // 8 active patients
+    await goToView(page, 'pacientes');
+    assertEqual(await page.locator('#patients-list li').count(), 8, 'all patients listed');
+    await page.click('#patient-search');
+    await page.keyboard.type('lopez');
+    assertEqual(await page.locator('#patients-list li').count(), 1, 'accent-insensitive: "lopez" finds López');
+    assertTrue((await page.locator('#patients-list').innerText()).includes('Martina López'), 'the match is Martina');
+    assertEqual(await page.evaluate(() => document.activeElement && document.activeElement.id), 'patient-search', 'typing keeps the focus');
+    await page.fill('#patient-search', 'SOF');
+    assertEqual(await page.locator('#patients-list li').count(), 1, 'case-insensitive prefix');
+    await page.fill('#patient-search', 'zzz');
+    assertTrue((await page.locator('#patients-list').innerText()).includes('Ningún paciente coincide'), 'empty state');
+    await page.fill('#patient-search', '');
+    assertEqual(await page.locator('#patients-list li').count(), 8, 'clearing restores the list');
+
+    // 6 or fewer active patients: no search box.
+    const small = buildSeed();
+    small.patients = small.patients.slice(0, 6);
+    await seedServer(page, small);
+    await goToView(page, 'pacientes');
+    assertEqual(await page.locator('#patient-search').count(), 0, 'no search box up to 6 patients');
+  } finally {
+    await context.close();
+  }
+}
+
 function checkSyntax() {
   const files = ['app.js', 'server.mjs', 'tools/e2e.mjs'];
   for (const f of files) {
@@ -1654,6 +1981,13 @@ async function main() {
     await check('welcome sheet: shows on a fresh account, "Ahora no" dismisses it for good, "Empezar" saves the profile', () => scenarioWelcome(browser, origin));
     await check('voice request carries profession and never the name', () => scenarioVoiceProfession(browser, origin));
     await check('system prompt uses the profession, is neutral, and sanitizes hostile input', () => scenarioPromptProfession(browser, origin));
+
+    // Patient file, WhatsApp, session notes, statements + CSV, search
+    await check('patient file: contact + notes save, omit when blank, never reach the voice request', () => scenarioPatientFile(browser, origin));
+    await check('WhatsApp: phone normalizer, reminder from the accounts sheet and from Hoy', () => scenarioWhatsApp(browser, origin));
+    await check('session notes: add/edit from Hoy, listed in the patient log (30 + Ver más), Deshacer asks first', () => scenarioSessionNotes(browser, origin));
+    await check('monthly statement text/WhatsApp/copy and month CSV (no clinical notes)', () => scenarioStatementAndCsv(browser, origin));
+    await check('Pacientes search: live, accent-insensitive, only above 6 patients', () => scenarioPatientSearch(browser, origin));
 
     console.log('\nTaking screenshots...');
     await takeScreenshots(browser, origin);
