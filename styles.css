@@ -606,3 +606,13 @@ dialog h2 { margin: 0 0 18px; font: 700 24px/1.2 var(--display); }
 #note-sheet textarea { font-weight: 400; }
 .search-field { margin: 0 0 12px; }
 .nowrap { white-space: nowrap; }
+
+.vacation-line { color: var(--muted); font-size: 13px; margin: 6px 4px 14px; }
+.vacation-line .link-btn { display: inline; margin: 0; padding: 0; font-weight: 400; font-size: inherit; color: var(--muted); text-decoration: underline; }
+.vacation-edit-actions { display: flex; justify-content: center; gap: 16px; margin-top: 10px; }
+.vacation-edit-actions[hidden] { display: none; }
+.vacation-edit-actions .link-btn { margin: 0; }
+.vacation-edit-actions .danger-link { display: inline; margin: 0; }
+#vacations-list .row { padding: 6px 0; }
+#vacations-list .row.past { color: var(--muted); }
+.row-actions .vacation-link { flex: none; font-weight: 400; color: var(--muted); }

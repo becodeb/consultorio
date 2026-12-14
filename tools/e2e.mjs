@@ -2078,6 +2078,223 @@ function checkSyntax() {
   }
 }
 
+/* ---------- scenarios: vacations + "Dar de baja" ---------- */
+
+async function hoyHasRow(page, name) {
+  await page.waitForTimeout(120);
+  return (await page.locator('li.row.appt', { hasText: name }).count()) > 0;
+}
+async function stepDay(page, n) {
+  for (let i = 0; i < Math.abs(n); i++) await page.click(`[data-act="day"][data-step="${n > 0 ? 1 : -1}"]`);
+  await page.waitForTimeout(150);
+}
+async function weekHasBlock(page, firstName) {
+  return (await page.locator(`.week-block[aria-label^="${firstName}"]`).count()) > 0;
+}
+
+async function scenarioDarDeBaja(browser, origin) {
+  const { context, page } = await freshPage(browser);
+  try {
+    await signup(page, origin, nextEmail('baja'));
+    await seedServer(page, buildSeed());
+
+    // The exact reported path: Hoy row kebab -> "Cambiar horario fijo" -> "Dar de baja".
+    assertTrue(await hoyHasRow(page, 'Martina López'), 'Martina has a session today before the baja');
+    await page.locator('li.row.appt', { hasText: 'Martina López' }).locator('[data-act="reprogramar"]').click();
+    await page.waitForSelector('#reschedule[open]');
+    await page.click('[data-choice="fixed"]');
+    await page.waitForSelector('#editor[open]');
+    assertTrue(await page.locator('#reschedule[open]').count() === 0, 'reschedule sheet must be closed');
+    page.once('dialog', d => d.accept());
+    await page.click('#remove');
+    await page.waitForTimeout(250);
+    assertTrue(await page.locator('#editor[open]').count() === 0, 'editor must close after Dar de baja');
+    assertTrue(!(await hoyHasRow(page, 'Martina López')), 'Martina must disappear from Hoy right after Dar de baja');
+    await stepDay(page, 3); // Thursday
+    assertTrue(!(await hoyHasRow(page, 'Martina López')), 'and from her other weekly day too');
+    await goToView(page, 'semana');
+    assertTrue(!(await weekHasBlock(page, 'Martina')), 'and from Semana');
+    await goToView(page, 'cuentas');
+    assertTrue((await page.locator('#app').innerText()).includes('Martina'), 'her marked sessions stay in Cuentas');
+
+    // Same through Pacientes (archive list): Valentina (Fridays) is dropped from Friday's Hoy.
+    await goToView(page, 'pacientes');
+    await page.locator('button.row[data-act="edit"]', { hasText: 'Valentina' }).click();
+    await page.waitForSelector('#editor[open]');
+    page.once('dialog', d => d.accept());
+    await page.click('#remove');
+    await page.waitForTimeout(250);
+    await goToView(page, 'hoy');
+    await stepDay(page, 4); // Friday
+    assertTrue(!(await hoyHasRow(page, 'Valentina')), 'baja from Pacientes also removes the patient from Hoy');
+  } finally {
+    await context.close();
+  }
+}
+
+async function scenarioVacationFlow(browser, origin) {
+  const { context, page } = await freshPage(browser);
+  try {
+    await signup(page, origin, nextEmail('vac'));
+    await seedServer(page, buildSeed());
+
+    await page.locator('li.row.appt', { hasText: 'Martina López' }).locator('[data-act="vacation"]').click();
+    await page.waitForSelector('#vacation-sheet[open]');
+    assertTrue((await page.locator('#vacation-title').innerText()).includes('Martina López'), 'sheet title names the patient');
+    assertEqual(await page.inputValue('#vacation-form [name="from"]'), ANCHOR_ISO, 'Desde defaults to the row date');
+    assertTrue(await page.locator('#vacation-form [type="checkbox"]').count() === 0, 'no open-ended toggle');
+    // Hasta is required and must not precede Desde.
+    await page.fill('#vacation-form [name="to"]', iso(addDays(ANCHOR, -2)));
+    await page.click('#vacation-form button[type="submit"]');
+    assertTrue(await page.locator('#vacation-sheet[open]').count() === 1, 'to < from keeps the sheet open');
+    await page.fill('#vacation-form [name="to"]', iso(addDays(ANCHOR, 10))); // Thursday of next week
+    await page.click('#vacation-form button[type="submit"]');
+    await page.waitForTimeout(250);
+    assertTrue((await page.locator('#toast').innerText()).includes('Martina está de vacaciones hasta el'), 'confirmation toast');
+
+    assertTrue(!(await hoyHasRow(page, 'Martina López')), 'row hidden today');
+    assertTrue(!(await page.locator('#now-card-slot').innerText()).includes('Martina'), 'and from the now card');
+    const line = page.locator('.vacation-line');
+    assertTrue((await line.innerText()).includes('De vacaciones: Martina (hasta'), 'muted line lists Martina');
+    await stepDay(page, 3);
+    assertTrue(!(await hoyHasRow(page, 'Martina López')), 'Thursday inside the range is empty');
+    await goToView(page, 'semana');
+    assertTrue(!(await weekHasBlock(page, 'Martina')), 'Semana shows no Martina block this week');
+    await page.click('[data-act="week"][data-step="1"]');
+    await page.waitForTimeout(150);
+    assertTrue(!(await weekHasBlock(page, 'Martina')), 'nor next week (Mon..Thu inside)');
+    await goToView(page, 'mes');
+    const todayCell = await page.locator(`.month-cell[data-date="${ANCHOR_ISO}"] .dot`).count();
+    // today still has other patients (Lucía, Tomás, Joaquín): just assert Martina's colour is absent
+    const colours = await page.locator(`.month-cell[data-date="${ANCHOR_ISO}"] .dot`).evaluateAll(els => els.map(e => e.style.background));
+    assertTrue(todayCell >= 1 && !colours.some(c => c.includes('76, 141, 246') || c.includes('#4c8df6')), 'Mes dots drop Martina');
+    await goToView(page, 'hoy');
+    await stepDay(page, 14); // Monday after the vacation ends
+    assertTrue(await hoyHasRow(page, 'Martina López'), 'she is back after the range');
+
+    // Terminar via the muted line on a day inside the range: not started before today -> removed.
+    await page.click('[data-act="today"]');
+    await page.locator('.vacation-line [data-act="vacation-edit"]').click();
+    await page.waitForSelector('#vacation-sheet[open]');
+    await page.click('#vacation-end');
+    await page.waitForTimeout(250);
+    assertTrue(await hoyHasRow(page, 'Martina López'), 'Terminar restores today\'s row');
+    assertTrue(await page.locator('.vacation-line').count() === 0, 'line disappears');
+    await stepDay(page, 3);
+    assertTrue(await hoyHasRow(page, 'Martina López'), 'and the next occurrences');
+  } finally {
+    await context.close();
+  }
+}
+
+async function scenarioVacationExtraAndEditor(browser, origin) {
+  const { context, page } = await freshPage(browser);
+  try {
+    await signup(page, origin, nextEmail('vacedit'));
+    const seed = buildSeed();
+    const thursday = iso(addDays(ANCHOR, 3));
+    seed.patients.find(p => p.id === 'p1').vacations = [{ id: 'v1', from: iso(addDays(ANCHOR, -1)), to: iso(addDays(ANCHOR, 10)) }];
+    seed.changes.push({ id: 'cx', patientId: 'p1', kind: 'extra', date: thursday, time: '10:00' });
+    await seedServer(page, seed);
+
+    assertTrue(!(await hoyHasRow(page, 'Martina López')), 'seeded vacation hides today');
+    await stepDay(page, 3);
+    const rows = page.locator('li.row.appt', { hasText: 'Martina López' });
+    assertEqual(await rows.count(), 1, 'only the explicit extra session shows inside the vacation');
+    assertTrue((await rows.first().innerText()).includes('10:00'), 'it is the 10:00 extra');
+
+    await goToView(page, 'pacientes');
+    assertTrue((await page.locator('button.row', { hasText: 'Martina López' }).innerText()).includes('De vacaciones hasta'), 'Pacientes marker');
+
+    // Editor list: edit and delete.
+    await page.locator('button.row[data-act="edit"]', { hasText: 'Martina López' }).click();
+    await page.waitForSelector('#editor[open]');
+    assertEqual(await page.locator('#vacations-list .row').count(), 1, 'editor lists the period');
+    await page.click('#vacations-list [data-act="vacation-edit-row"]');
+    await page.waitForSelector('#vacation-sheet[open]');
+    await page.fill('#vacation-form [name="to"]', iso(addDays(ANCHOR, 20)));
+    await page.click('#vacation-form button[type="submit"]');
+    await page.waitForTimeout(250);
+    assertTrue((await page.locator('#vacations-list').innerText()).includes(`${addDays(ANCHOR, 20).getDate()}/${addDays(ANCHOR, 20).getMonth() + 1}`), 'edited end date listed');
+    await page.click('#vacation-add');
+    await page.waitForSelector('#vacation-sheet[open]');
+    await page.fill('#vacation-form [name="to"]', iso(addDays(ANCHOR, 60)));
+    await page.click('#vacation-form button[type="submit"]');
+    await page.waitForTimeout(250);
+    assertEqual(await page.locator('#vacations-list .row').count(), 2, 'added a second period');
+    await page.locator('#vacations-list [data-act="vacation-delete-row"]').first().click();
+    await page.locator('#vacations-list [data-act="vacation-delete-row"]').first().click();
+    await page.waitForTimeout(700);
+    assertEqual(await page.locator('#vacations-list .row').count(), 0, 'both deleted');
+    const server = await readServerData(page);
+    assertEqual((server.data.patients.find(p => p.id === 'p1').vacations || []).length, 0, 'deletion synced');
+    await page.click('#cancel');
+    await goToView(page, 'hoy');
+    assertTrue(await hoyHasRow(page, 'Martina López'), 'back in the agenda once the periods are gone');
+  } finally {
+    await context.close();
+  }
+}
+
+async function voiceSay(page, actions, text) {
+  await page.route('**/api/voice', route => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify({ actions, reply: 'Listo.' }),
+  }));
+  await page.click('#mic-fab');
+  await page.waitForSelector('#voice-sheet[open]');
+  await page.fill('#voice-text-input', text);
+  await page.click('#voice-text-form button[type="submit"]');
+  await page.waitForFunction(() => (document.querySelector('#voice-chat')?.innerHTML || '').includes('chat-done'));
+}
+
+async function scenarioVoiceVacation(browser, origin) {
+  const { context, page } = await freshPage(browser);
+  try {
+    await signup(page, origin, nextEmail('voicevac'));
+    const seed = buildSeed();
+    seed.patients.find(p => p.id === 'p4').vacations = [{ id: 'v1', from: iso(addDays(ANCHOR, -3)), to: iso(addDays(ANCHOR, 5)) }];
+    await seedServer(page, seed);
+
+    const from = iso(addDays(ANCHOR, 7)), to = iso(addDays(ANCHOR, 14));
+    await voiceSay(page, [{ type: 'set_vacation', patientId: 'p2', from, to }], 'Sofía se va de vacaciones');
+    assertTrue((await page.locator('#voice-chat').innerText()).includes('vacaciones del'), 'description shown');
+    await page.waitForTimeout(700);
+    let s = await readServerData(page);
+    let vac = s.data.patients.find(p => p.id === 'p2').vacations;
+    assertTrue(vac && vac.length === 1 && vac[0].from === from && vac[0].to === to, 'set_vacation applied');
+    await page.click('#voice-undo');
+    await page.waitForFunction(() => (document.getElementById('toast')?.textContent || '').includes('Deshecho'));
+    await page.waitForTimeout(700);
+    s = await readServerData(page);
+    assertEqual((s.data.patients.find(p => p.id === 'p2').vacations || []).length, 0, 'undo removes it');
+    // An open-ended vacation is rejected (the assistant must ask for the return date).
+    await page.unroute('**/api/voice');
+    await page.evaluate(() => {});
+  } finally {
+    await context.close();
+  }
+
+  const second = await freshPage(browser);
+  try {
+    const page2 = second.page;
+    await signup(page2, origin, nextEmail('voicevac2'));
+    const seed = buildSeed();
+    seed.patients.find(p => p.id === 'p4').vacations = [{ id: 'v1', from: iso(addDays(ANCHOR, -3)), to: iso(addDays(ANCHOR, 5)) }];
+    await seedServer(page2, seed);
+    await voiceSay(page2, [{ type: 'end_vacation', patientId: 'p4', date: ANCHOR_ISO }], 'Tomás volvió de vacaciones');
+    await page2.waitForTimeout(700);
+    let s = await readServerData(page2);
+    assertEqual(s.data.patients.find(p => p.id === 'p4').vacations[0].to, iso(addDays(ANCHOR, -1)), 'end_vacation ends it yesterday');
+    await page2.click('#voice-undo');
+    await page2.waitForFunction(() => (document.getElementById('toast')?.textContent || '').includes('Deshecho'));
+    await page2.waitForTimeout(700);
+    s = await readServerData(page2);
+    assertEqual(s.data.patients.find(p => p.id === 'p4').vacations[0].to, iso(addDays(ANCHOR, 5)), 'undo restores the range');
+  } finally {
+    await second.context.close();
+  }
+}
+
 /* ---------- main ---------- */
 async function main() {
   checkSyntax();
@@ -2149,6 +2366,12 @@ async function main() {
     await check('forgot password: identical 200 for known/unknown/malformed emails, mail only for the real account', () => scenarioForgotNoEnumeration(browser, origin));
     await check('password reset: link sets a new password, logs in, logs out other devices, single use', () => scenarioPasswordReset(browser, origin));
     await check('account deletion: wrong password rejected, right one wipes account + local data, feedback anonymized', () => scenarioAccountDeletion(browser, origin));
+
+    // Vacations + the "Dar de baja" regression
+    await check('Dar de baja from Hoy kebab -> Cambiar horario fijo (and from Pacientes) removes the patient from Hoy/Semana', () => scenarioDarDeBaja(browser, origin));
+    await check('vacation from the Hoy row: empty agenda slots in Hoy/Semana/Mes, muted line, Terminar restores', () => scenarioVacationFlow(browser, origin));
+    await check('vacation: extra session inside it still shows, Pacientes marker, editor list edit/add/delete', () => scenarioVacationExtraAndEditor(browser, origin));
+    await check('voice set_vacation / end_vacation apply and Deshacer restores', () => scenarioVoiceVacation(browser, origin));
 
     console.log('\nTaking screenshots...');
     await takeScreenshots(browser, origin);

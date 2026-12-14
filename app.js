@@ -168,6 +168,38 @@ function scheduleOn(patient, isoDate) {
   return best ? best.slots : [];
 }
 
+/** Whether `isoDate` falls inside one of the patient's vacation periods (inclusive;
+ *  `to` is always a date). Only the weekly schedule is suppressed — one-off extras stay. */
+function onVacation(patient, isoDate) {
+  return (patient.vacations || []).some(v => v.from <= isoDate && isoDate <= v.to);
+}
+
+/** The vacation period covering `isoDate` (or null). */
+function vacationOn(patient, isoDate) {
+  return (patient.vacations || []).find(v => v.from <= isoDate && isoDate <= v.to) || null;
+}
+
+function addVacation(patient, from, to) {
+  (patient.vacations = patient.vacations || []).push({ id: uid(), from, to });
+}
+
+/** Ends the vacation covering `isoDate` the day before it (so the patient is back that
+ *  day); removes the period outright if it has not started before `isoDate`. */
+function endVacationOn(patient, isoDate) {
+  const v = vacationOn(patient, isoDate);
+  if (!v) return false;
+  const prev = iso(addDays(dateFromIso(isoDate), -1));
+  if (v.from > prev) patient.vacations = patient.vacations.filter(x => x !== v);
+  else v.to = prev;
+  return true;
+}
+
+/** Vacation periods still relevant on `todayIso` (current or future), soonest first. */
+function activeVacations(patient, todayIso) {
+  return (patient.vacations || []).filter(v => v.to >= todayIso)
+    .sort((a, b) => a.from.localeCompare(b.from));
+}
+
 /** The price effective on `isoDate` — same "latest entry not after this date" rule as
  *  `scheduleOn`. Attendance freezes this at marking time, so a past session always charges
  *  what was valid that day even after a later price change. */
@@ -338,10 +370,14 @@ function slotOccursOn(slot, isoDate) {
  */
 function appointmentsOn(db, isoDate) {
   const out = [];
+  const todayIso = iso(new Date());
 
   for (const p of db.patients) {
     if (p.since && isoDate < p.since) continue;
-    const slots = scheduleOn(p, isoDate).filter(sl => slotOccursOn(sl, isoDate));
+    // "Dar de baja" (active:false) stops everything scheduled from today on; days before
+    // today keep being computed so already-marked history still shows on its day.
+    if (p.active === false && isoDate >= todayIso) continue;
+    const slots = onVacation(p, isoDate) ? [] : scheduleOn(p, isoDate).filter(sl => slotOccursOn(sl, isoDate));
     for (const slot of slots) {
       const removed = db.changes.some(c =>
         (c.kind === 'move' || c.kind === 'cancel') &&
@@ -393,14 +429,14 @@ function findOccurrence(db, patientId, isoDate) {
  */
 function upcomingOccurrences(db, patientId, todayIso, days = 21) {
   const p = findPatient(db, patientId);
-  if (!p) return [];
+  if (!p || p.active === false) return [];
   const today = dateFromIso(todayIso);
   const endIso = iso(addDays(today, days));
   const out = [];
   for (let i = 0; i < days; i++) {
     const dISO = iso(addDays(today, i));
     if (p.since && dISO < p.since) continue;
-    const slots = scheduleOn(p, dISO).filter(sl => slotOccursOn(sl, dISO));
+    const slots = onVacation(p, dISO) ? [] : scheduleOn(p, dISO).filter(sl => slotOccursOn(sl, dISO));
     for (const slot of slots) {
       const moved = db.changes.find(c => c.kind === 'move' && c.patientId === patientId && c.date === dISO && c.time === slot.time);
       if (moved) continue; // represented once, at its toDate, below
@@ -453,6 +489,7 @@ function buildVoiceContext(db) {
     price: priceOn(p, todayIso), schedule: scheduleOn(p, todayIso),
     priceHistory: p.prices.map(e => ({ from: e.from, amount: e.amount })),
     scheduledSchedule: upcomingChanges(p, todayIso).schedules.map(e => ({ from: e.from, slots: e.slots })),
+    vacations: activeVacations(p, todayIso).map(v => ({ from: v.from, to: v.to })),
   }));
 
   const weekStart = mondayOf(today);
@@ -534,6 +571,16 @@ function validateVoiceAction(db, a) {
     case 'deactivate_patient':
       if (!findPatient(db, a.patientId)) return 'paciente inexistente';
       return null;
+    case 'set_vacation':
+      if (!findPatient(db, a.patientId)) return 'paciente inexistente';
+      if (typeof a.from !== 'string' || !ISO_DATE_RE.test(a.from)) return 'fecha inválida';
+      if (typeof a.to !== 'string' || !ISO_DATE_RE.test(a.to) || a.to < a.from) return 'falta la fecha de vuelta';
+      return null;
+    case 'end_vacation':
+      if (!findPatient(db, a.patientId)) return 'paciente inexistente';
+      if (typeof a.date !== 'string' || !ISO_DATE_RE.test(a.date)) return 'fecha inválida';
+      if (!vacationOn(findPatient(db, a.patientId), a.date)) return 'no está de vacaciones en esa fecha';
+      return null;
     case 'record_payment': {
       if (!findPatient(db, a.patientId)) return 'paciente inexistente';
       if (!ISO_DATE_RE.test(a.date)) return 'fecha inválida';
@@ -577,6 +624,10 @@ function describeVoiceAction(db, a) {
     }
     case 'deactivate_patient':
       return `${name}: dado de baja`;
+    case 'set_vacation':
+      return `${name}: vacaciones del ${describeDateShort(a.from)} al ${describeDateShort(a.to)}`;
+    case 'end_vacation':
+      return `${name}: vuelve de vacaciones el ${describeDateShort(a.date)}`;
     case 'record_payment': {
       const amount = (a.amount === null || a.amount === undefined) ? balanceOf(db, a.patientId) : Number(a.amount);
       return `${name}: pagó ${moneyFmt(amount)}`;
@@ -632,6 +683,12 @@ function applyVoiceAction(db, a) {
     }
     case 'deactivate_patient':
       findPatient(db, a.patientId).active = false;
+      return;
+    case 'set_vacation':
+      addVacation(findPatient(db, a.patientId), a.from, a.to);
+      return;
+    case 'end_vacation':
+      endVacationOn(findPatient(db, a.patientId), a.date);
       return;
     case 'record_payment': {
       const amount = (a.amount === null || a.amount === undefined) ? balanceOf(db, a.patientId) : Math.round(Number(a.amount));
@@ -1191,7 +1248,8 @@ function apptRowHtml(a) {
   }
   const actionsHtml = !status
     ? `<button class="btn-mark vino" data-act="mark" data-status="present" data-id="${p.id}" data-time="${a.time}">${CHECK}Vino</button>
-       <button class="btn-mark novino" data-act="mark" data-status="absent" data-id="${p.id}" data-time="${a.time}">${XICON}No vino</button>`
+       <button class="btn-mark novino" data-act="mark" data-status="absent" data-id="${p.id}" data-time="${a.time}">${XICON}No vino</button>
+       <button type="button" class="link-btn vacation-link" data-act="vacation" data-id="${p.id}" aria-label="Vacaciones de ${esc(p.name)}">Vacaciones</button>`
     : `<span class="chip ${status}">${status === 'present' ? 'Vino' : 'No vino'}</span>
        <button class="btn ghost small" data-act="undo" data-id="${p.id}" data-time="${a.time}">Deshacer</button>
        ${noteHtml}${payHtml}`;
@@ -1243,6 +1301,14 @@ function renderHoy() {
       html += '<ul class="list">' + appts.map(apptRowHtml).join('') + '</ul>';
     } else {
       html += '<div class="empty">Nadie tiene turno este día.</div>';
+    }
+
+    const onVac = active.filter(p => vacationOn(p, date)).sort(byName);
+    if (onVac.length) {
+      html += `<div class="vacation-line">De vacaciones: ${onVac.map(p => {
+        const v = vacationOn(p, date);
+        return `<button type="button" class="link-btn" data-act="vacation-edit" data-id="${p.id}" data-vac="${v.id}">${esc(p.name.split(' ')[0])} (hasta ${describeDateShort(v.to)})</button>`;
+      }).join(', ')}</div>`;
     }
 
     html += `<div class="day-total"><span>Atendidos ${daySessions.length} de ${appts.length}</span>
@@ -1410,6 +1476,8 @@ function renderMes() {
 function upcomingMarkerHtml(p, todayIso) {
   const up = upcomingChanges(p, todayIso);
   let html = '';
+  const vac = vacationOn(p, todayIso);
+  if (vac) html += `<div class="sub upcoming">De vacaciones hasta ${describeDateShort(vac.to)}</div>`;
   if (up.prices.length) html += `<div class="sub upcoming">${moneyFmt(up.prices[0].amount)} desde ${describeDateShort(up.prices[0].from)}</div>`;
   if (up.schedules.length) html += `<div class="sub upcoming">${slotsText(up.schedules[0].slots)} desde ${describeDateShort(up.schedules[0].from)}</div>`;
   return html;
@@ -1716,6 +1784,8 @@ function openEditor(p) {
   form.elements.notes.value = (p && p.notes) || '';
   setContactOpen(!!(contact.guardian || contact.phone || (p && p.notes)));
   renderUpcomingSessions(p ? p.id : null);
+  document.getElementById('vacations-section').hidden = !p;
+  renderVacationsList(p ? p.id : null);
   editor.showModal();
   if (!p) form.elements.patientName.focus();
 }
@@ -1871,6 +1941,10 @@ app.addEventListener('click', e => {
     exportMonthCsv();
   } else if (act === 'reprogramar') {
     openReschedule(id, date, el.dataset.time || '');
+  } else if (act === 'vacation') {
+    openVacationSheet(id, { date });
+  } else if (act === 'vacation-edit') {
+    openVacationSheet(id, { vacId: el.dataset.vac });
   } else if (act === 'quick-pay') {
     const amount = Number(el.dataset.amount) || 0;
     if (amount > 0) { recordPayment(db, id, el.dataset.date, amount); save(); render(); }
@@ -2138,6 +2212,10 @@ reschedule.addEventListener('click', e => {
     if (!p) return;
     openWhatsApp(waLink(p.contact && p.contact.phone, reminderText(db, p, rescheduleCtx)));
     reschedule.close();
+  } else if (choice.dataset.choice === 'vacation') {
+    const ctx = rescheduleCtx;
+    reschedule.close();
+    openVacationSheet(ctx.patientId, { date: ctx.date });
   } else if (choice.dataset.choice === 'fixed') {
     const p = findPatient(db, rescheduleCtx.patientId);
     reschedule.close();
@@ -2154,6 +2232,92 @@ rescheduleForm.addEventListener('submit', e => {
   rescheduleOccurrence(db, rescheduleCtx.patientId, rescheduleCtx.date, toDate, toTime);
   save(); reschedule.close(); refreshAfterRescheduleMutation(); render(); toast('Sesión reprogramada');
 });
+
+/* ---------- vacation sheet ---------- */
+const vacationSheet = document.getElementById('vacation-sheet');
+const vacationForm = document.getElementById('vacation-form');
+let vacationCtx = null; // { patientId, vacId|null }
+
+function openVacationSheet(patientId, opts = {}) {
+  const p = findPatient(db, patientId);
+  if (!p) return;
+  const v = opts.vacId ? (p.vacations || []).find(x => x.id === opts.vacId) : null;
+  vacationCtx = { patientId, vacId: v ? v.id : null };
+  document.getElementById('vacation-title').textContent = `Vacaciones de ${p.name}`;
+  vacationForm.elements.from.value = v ? v.from : (opts.date || iso(new Date()));
+  vacationForm.elements.to.value = v ? v.to : '';
+  document.getElementById('vacation-edit-actions').hidden = !v;
+  vacationSheet.showModal();
+}
+
+function afterVacationChange(patientId) {
+  save(); render();
+  if (editor.open && state.editing === patientId) renderVacationsList(patientId);
+}
+
+document.getElementById('vacation-cancel').onclick = () => vacationSheet.close();
+vacationForm.addEventListener('submit', e => {
+  e.preventDefault();
+  if (!vacationCtx) return;
+  const p = findPatient(db, vacationCtx.patientId);
+  const from = vacationForm.elements.from.value, to = vacationForm.elements.to.value;
+  if (!p || !ISO_DATE_RE.test(from) || !ISO_DATE_RE.test(to)) { toast('Completá las dos fechas'); return; }
+  if (to < from) { toast('La vuelta tiene que ser igual o posterior al inicio'); return; }
+  const v = vacationCtx.vacId ? (p.vacations || []).find(x => x.id === vacationCtx.vacId) : null;
+  if (v) { v.from = from; v.to = to; } else addVacation(p, from, to);
+  vacationSheet.close();
+  afterVacationChange(p.id);
+  toast(`${p.name.split(' ')[0]} está de vacaciones hasta el ${describeDateShort(to)}`);
+});
+document.getElementById('vacation-end').onclick = () => {
+  const p = vacationCtx && findPatient(db, vacationCtx.patientId);
+  const v = p && (p.vacations || []).find(x => x.id === vacationCtx.vacId);
+  if (!v) return;
+  const todayIso = iso(new Date());
+  const yesterday = iso(addDays(new Date(), -1));
+  if (v.from > yesterday) p.vacations = p.vacations.filter(x => x !== v); // not started yet
+  else if (v.to >= todayIso) v.to = yesterday;
+  vacationSheet.close();
+  afterVacationChange(p.id);
+  toast(`${p.name.split(' ')[0]} vuelve a sus sesiones`);
+};
+document.getElementById('vacation-delete').onclick = () => {
+  const p = vacationCtx && findPatient(db, vacationCtx.patientId);
+  if (!p) return;
+  p.vacations = (p.vacations || []).filter(x => x.id !== vacationCtx.vacId);
+  vacationSheet.close();
+  afterVacationChange(p.id);
+  toast('Vacaciones borradas');
+};
+
+/** Editor section: current/future periods first, then at most the last 3 past ones. */
+function renderVacationsList(patientId) {
+  const p = findPatient(db, patientId);
+  const el = document.getElementById('vacations-list');
+  if (!p) { el.innerHTML = ''; return; }
+  const todayIso = iso(new Date());
+  const act = activeVacations(p, todayIso);
+  const past = (p.vacations || []).filter(v => v.to < todayIso).sort((a, b) => b.from.localeCompare(a.from)).slice(0, 3);
+  const row = (v, cls) => `<div class="row ${cls}"><span class="who"><span class="name">${describeDateShort(v.from)} al ${describeDateShort(v.to)}</span></span>
+    <button type="button" class="link-btn" data-act="vacation-edit-row" data-vac="${v.id}">Editar</button>
+    <button type="button" class="link-btn" data-act="vacation-delete-row" data-vac="${v.id}">Borrar</button></div>`;
+  el.innerHTML = act.map(v => row(v, '')).join('') + past.map(v => row(v, 'past')).join('');
+}
+document.getElementById('vacations-list').addEventListener('click', e => {
+  const b = e.target.closest('[data-act]');
+  const pid = state.editing;
+  if (!b || !pid) return;
+  if (b.dataset.act === 'vacation-edit-row') openVacationSheet(pid, { vacId: b.dataset.vac });
+  else if (b.dataset.act === 'vacation-delete-row') {
+    const p = findPatient(db, pid);
+    p.vacations = (p.vacations || []).filter(x => x.id !== b.dataset.vac);
+    afterVacationChange(pid);
+    toast('Vacaciones borradas');
+  }
+});
+document.getElementById('vacation-add').onclick = () => {
+  if (state.editing) openVacationSheet(state.editing, { date: iso(new Date()) });
+};
 
 /* ---------- patient accounts sheet ---------- */
 const accountsSheet = document.getElementById('accounts-sheet');
