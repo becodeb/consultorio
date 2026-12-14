@@ -30,7 +30,7 @@ new fields optional; Spanish es-AR UI copy, English code. TDD off; checks: `node
       lists periods (edit/delete); voice action `set_vacation`. e2e tests.
       User refinement 2026-12-14: only "Desde"/"Hasta" (no open-ended periods) and the
       vacation slot looks empty in the agenda (no badge).
-- [ ] V3 Deploy, verify in production, mark suggestions done.
+- [x] V3 Deploy, verify in production, mark suggestions done.
 
 ## Progress
 - V1+V2 done (route: delegated direct, writer trigger: 5 files). V1 root cause:
@@ -39,3 +39,4 @@ new fields optional; Spanish es-AR UI copy, English code. TDD off; checks: `node
   Cuentas untouched). V2 as scoped. Parent fix: `.vacation-edit-actions[hidden]` (CSS
   display:flex beat the hidden attribute, so "Terminar/Borrar" showed on a new period).
   Checks: e2e 34/34 PASS; Hoy/sheet/Semana reviewed light + dark.
+- V3: 4ff3de9 on main, deployed (tpwxyi6wlmav47po6uhci1xd); prod health 200 and `#vacation-sheet` served. Suggestions #2-#4 marked done. Not checked in prod with her real data.
